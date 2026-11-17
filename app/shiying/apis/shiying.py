@@ -18,7 +18,8 @@ from app.shiying.vps_login import FILE_DIR
 
 shiying_router = APIRouter(prefix="/shiying", tags=["时颖报关资料上传"])
 
-MAX_ZIP_SIZE = 3 * 1024 * 1024 * 1024  # 月底汇总包约 350 票，每票 4 个 PDF 约 4MB
+# 一票 4 个 PDF 约 4MB，50MB 约 10 票；月底汇总等大包用命令行脚本或拆成几个包上传
+MAX_ZIP_SIZE = 50 * 1024 * 1024
 MAX_PENDING = 30  # 排队中的任务上限，防止被刷
 MAX_QUERY_IDS = 100
 JOB_ID_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -82,7 +83,7 @@ def upload(request: Request, file: UploadFile = File(..., description="zip 压�
     size = _save_upload(file, dest)
     if size > MAX_ZIP_SIZE:
         dest.unlink(missing_ok=True)
-        raise HTTPException(413, f"压缩包超过 {MAX_ZIP_SIZE // 1024 // 1024}MB")
+        raise HTTPException(413, f"压缩包超过 {MAX_ZIP_SIZE // 1024 // 1024}MB，请拆成几个包上传")
     if not zipfile.is_zipfile(dest):
         dest.unlink(missing_ok=True)
         raise HTTPException(400, f"{name} 不是有效的 zip 压缩包")

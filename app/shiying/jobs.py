@@ -20,7 +20,7 @@ from app.shiying.vps_login import FILE_DIR, client_from_env
 
 JOBS = "shiying_upload_jobs"
 PENDING = ("queued", "processing")
-MAX_GROUPS = 1000  # 一个压缩包最多多少票（接口免登录，防止一个包触发大量平台查询；月底汇总包约 350 票）
+MAX_GROUPS = 200  # 一个压缩包最多多少票（接口免登录，防止一个包触发大量平台查询）
 
 _queue: "queue.Queue[str]" = queue.Queue()
 _lock = threading.Lock()

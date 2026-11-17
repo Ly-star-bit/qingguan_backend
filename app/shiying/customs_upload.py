@@ -230,13 +230,30 @@ def scan_zip(zf: zipfile.ZipFile, zip_name: str = "") -> ZipPlan:
 
 
 # ----------------------------------------------------------------------------- 接口
+def _similar(client: VPSClient, contract_no: str) -> list[str]:
+    """查不到时用号码的一部分再查，找出只差一两个字的合同协议号
+    （如 -B01 写成了 -BO1、多打或打错一个字母）。只用于提示，查询出错时不提示。"""
+    base = contract_no.split("-")[0]
+    for key in dict.fromkeys([base, contract_no[:8], base[-6:]]):
+        if len(key) < 6 or key == contract_no:
+            continue
+        try:
+            r = client.post(f"{API}/page", json={"declareDocumentNo": key, "pageIndex": 1, "pageSize": 3}) or {}
+        except Exception:  # noqa: BLE001
+            return []
+        found = [str(x.get("declareDocumentNo")) for x in (r.get("content") or [])][:3]
+        if found:
+            return found
+    return []
+
+
 def find_record(client: VPSClient, contract_no: str) -> dict:
     # 平台按“包含”查询、不区分大小写，这里只认完全相同的合同协议号
     r = client.post(f"{API}/page", json={"declareDocumentNo": contract_no, "pageIndex": 1, "pageSize": 100})
     found = (r or {}).get("content") or []
     rows = [x for x in found if str(x.get("declareDocumentNo", "")).upper() == contract_no.upper()]
     if not rows:
-        similar = [str(x.get("declareDocumentNo")) for x in found[:3]]
+        similar = [str(x.get("declareDocumentNo")) for x in found[:3]] or _similar(client, contract_no)
         hint = f"（平台上相近的：{'、'.join(similar)}，请核对文件名）" if similar else ""
         raise CustomsUploadError(f"报关资料列表中查询不到合同协议号 {contract_no}{hint}")
     if len(rows) > 1:

@@ -117,3 +117,5 @@ AsposeCells_net/
 JAVA-Aspose.Excel-24.7/
 # 查验工作台附件（客户资料，不入库）
 file/inspection/
+# 时颖报关资料上传：暂存的压缩包和平台登录令牌
+file/shiying/

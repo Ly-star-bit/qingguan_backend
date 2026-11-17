@@ -78,6 +78,8 @@ EXCLUDED_PATHS = {
     "/api/17track/notify/",
     # 统一认证登录：换到本系统令牌之前还没有令牌
     "/api/oidc/*",
+    # 时颖报关资料上传：免登录，任何人都能用（见 app/shiying/apis/shiying.py）
+    "/api/shiying/*",
 }
 
 # 只校验登录、不走 Casbin 的接口：所有登录用户都需要调用，

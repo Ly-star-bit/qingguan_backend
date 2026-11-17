@@ -46,6 +46,7 @@ dependencies = [
     "pymupdf>=1.26.7",
     "schedule>=1.2.2",
     "openai>=2.30.0",
+    "oss2>=2.19.1",
 ]
 
 

@@ -1,0 +1,215 @@
+"""7501 税单与报关行账单核对的接口（页面 /business/sop7501）。
+
+数据由后台定时任务（app/sop7501/service.py）每 30 分钟从 customs@hubs-scs.com 抓取 T-Link 邮件后生成，
+也可以在页面上「立即执行」或手动上传 PDF。接口权限由 Casbin 控制，角色见 app/sop7501/setup_roles.py：
+  sop7501_viewer   查看两张登记表、统计、运行记录、PDF
+  sop7501_operator 另外可以立即执行、上传 PDF
+"""
+import re
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse
+
+from app.db_mongo import db
+from app.sop7501 import mailbox, service
+from app.sop7501.service import BILL_ROWS, FILES, RUNS, STATE, TAX_ROWS
+
+sop7501_router = APIRouter(prefix="/sop7501", tags=["7501税单核对"])
+
+MAX_UPLOAD_FILES = 30
+MAX_UPLOAD_SIZE = 20 * 1024 * 1024
+FILE_ID_RE = re.compile(r"^[0-9a-f]{64}$")
+DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+BILL_RESULTS = ("✓", "待核", "❌")
+ROW_HIDDEN = {"gen": 0}
+
+
+def _user(request: Request) -> str:
+    username = (getattr(request.state, "user", None) or {}).get("sub")
+    if not username:
+        raise HTTPException(status_code=401, detail="请先登录")
+    return username
+
+
+def _contains(q: str, keys: List[str]) -> Dict[str, Any]:
+    pattern = {"$regex": re.escape(q.strip()), "$options": "i"}
+    return {"$or": [{k: pattern} for k in keys]}
+
+
+def _day_range(field: str, date_from: Optional[str], date_to: Optional[str]) -> Dict[str, Any]:
+    cond: Dict[str, str] = {}
+    for op, v in (("$gte", date_from), ("$lte", date_to)):
+        if v:
+            if not DAY_RE.match(v):
+                raise HTTPException(status_code=400, detail="日期格式应为 YYYY-MM-DD")
+            cond[op] = v
+    return {field: cond} if cond else {}
+
+
+def _page(collection: str, query: Dict[str, Any], sort: List, page: int, page_size: int) -> Dict[str, Any]:
+    total = db[collection].count_documents(query)
+    cursor = db[collection].find(query, ROW_HIDDEN).sort(sort).skip((page - 1) * page_size).limit(page_size)
+    items = []
+    for d in cursor:
+        d["id"] = d.pop("_id")
+        items.append(d)
+    return {"items": items, "total": total, "page": page, "pageSize": page_size}
+
+
+def _run_public(run: Dict[str, Any]) -> Dict[str, Any]:
+    out = {k: v for k, v in run.items() if k not in ("_id", "startedAt", "finishedAt")}
+    out.update(id=run["_id"], startedAt=service.iso(run.get("startedAt")), finishedAt=service.iso(run.get("finishedAt")))
+    return out
+
+
+@sop7501_router.get("/overview", summary="7501核对：运行状态与统计看板")
+def overview(request: Request):
+    _user(request)
+    cfg = mailbox.config_from_env()
+    state = db[STATE].find_one({"_id": "state"}) or {}
+    last = db[RUNS].find_one({}, sort=[("startedAt", -1)])
+    return {
+        "mailConfigured": cfg is not None,
+        "mailbox": cfg.user if cfg else None,
+        "schedulerEnabled": service.scheduler_enabled(),
+        "intervalMinutes": service.INTERVAL_MINUTES,
+        "nextRunAt": service.next_run_at() if service.scheduler_enabled() else None,
+        **service.lock_status(),
+        "lastRun": _run_public(last) if last else None,
+        "mailOkAt": service.iso(state.get("mailOkAt")),
+        "rebuiltAt": service.iso(state.get("rebuiltAt")),
+        "conflictEntries": state.get("conflictEntries") or [],
+        "kpis": state.get("kpis"),
+    }
+
+
+@sop7501_router.get("/tax-rows", summary="7501核对：税单登记")
+def tax_rows(
+    request: Request,
+    q: str = "",
+    verification: str = Query("", description="OK / pending"),
+    conflict: bool = False,
+    date_from: Optional[str] = Query(None, alias="dateFrom"),
+    date_to: Optional[str] = Query(None, alias="dateTo"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=500, alias="pageSize"),
+):
+    _user(request)
+    conds: List[Dict[str, Any]] = []
+    if q.strip():
+        conds.append(_contains(q, ["awb", "entryNumber", "blOrAwb", "ior", "attachmentName"]))
+    if verification == "OK":
+        conds.append({"verification": "OK"})
+    elif verification == "pending":
+        conds.append({"verification": {"$ne": "OK"}})
+    if conflict:
+        conds.append({"hasVersionConflict": True})
+    rng = _day_range("receivedDate", date_from, date_to)
+    if rng:
+        conds.append(rng)
+    query = {"$and": conds} if conds else {}
+    return _page(TAX_ROWS, query, [("receivedDate", -1), ("entryNumber", 1), ("_id", 1)], page, page_size)
+
+
+@sop7501_router.get("/bill-rows", summary="7501核对：税单及清关费账单登记")
+def bill_rows(
+    request: Request,
+    q: str = "",
+    result: str = Query("", description="✓ / 待核 / ❌"),
+    date_from: Optional[str] = Query(None, alias="dateFrom"),
+    date_to: Optional[str] = Query(None, alias="dateTo"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=500, alias="pageSize"),
+):
+    _user(request)
+    conds: List[Dict[str, Any]] = []
+    if q.strip():
+        conds.append(_contains(q, ["mawb", "entryNumber", "invoiceNo", "attachmentName"]))
+    if result:
+        if result not in BILL_RESULTS:
+            raise HTTPException(status_code=400, detail="核对结果只能是 ✓、待核、❌")
+        conds.append({"checkResult": result})
+    rng = _day_range("invoiceDate", date_from, date_to)
+    if rng:
+        conds.append(rng)
+    query = {"$and": conds} if conds else {}
+    return _page(BILL_ROWS, query, [("recordDate", -1), ("invoiceNo", -1), ("_id", 1)], page, page_size)
+
+
+@sop7501_router.get("/logs", summary="7501核对：运行记录与拦截日志")
+def logs(
+    request: Request,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100, alias="pageSize"),
+):
+    _user(request)
+    total = db[RUNS].count_documents({})
+    runs = db[RUNS].find({}).sort("startedAt", -1).skip((page - 1) * page_size).limit(page_size)
+    state = db[STATE].find_one({"_id": "state"}, {"auditEvents": 1}) or {}
+    return {
+        "runs": [_run_public(r) for r in runs],
+        "total": total,
+        "page": page,
+        "pageSize": page_size,
+        # 当前核对结果对应的处理说明（草稿过滤、同金额合并、多版本分叉、重复账单、跳过的 PDF）
+        "events": state.get("auditEvents") or [],
+    }
+
+
+@sop7501_router.get("/file", summary="7501核对：查看 PDF")
+def get_file(request: Request, file_id: str):
+    _user(request)
+    if not FILE_ID_RE.match(file_id or ""):
+        raise HTTPException(status_code=400, detail="文件 ID 不正确")
+    doc = db[FILES].find_one({"_id": file_id}, {"name": 1})
+    path = service.file_path(file_id)
+    if not doc or not path.is_file():
+        raise HTTPException(status_code=404, detail="文件不存在")
+    return FileResponse(
+        path,
+        media_type="application/pdf",
+        filename=doc.get("name") or f"{file_id}.pdf",
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+@sop7501_router.post("/run", summary="7501核对：立即执行")
+def run_now(request: Request):
+    user = _user(request)
+    if not service.start_run("manual", user, fetch_email=True):
+        raise HTTPException(status_code=409, detail="正在运行中，请稍后刷新查看结果")
+    return {"started": True}
+
+
+@sop7501_router.post("/upload", summary="7501核对：上传 PDF")
+def upload(request: Request, files: List[UploadFile] = File(...)):
+    user = _user(request)
+    if not files:
+        raise HTTPException(status_code=400, detail="请选择 PDF 文件")
+    if len(files) > MAX_UPLOAD_FILES:
+        raise HTTPException(status_code=400, detail=f"一次最多上传 {MAX_UPLOAD_FILES} 个文件")
+    results = []
+    stored = False
+    for f in files:
+        name = mailbox.safe_filename(f.filename or "upload.pdf")
+        data = f.file.read(MAX_UPLOAD_SIZE + 1)
+        if len(data) > MAX_UPLOAD_SIZE:
+            results.append({"name": name, "kind": "rejected", "error": f"文件超过 {MAX_UPLOAD_SIZE // 1024 // 1024}MB"})
+            continue
+        if not data.startswith(b"%PDF"):
+            results.append({"name": name, "kind": "rejected", "error": "不是 PDF 文件"})
+            continue
+        if not name.lower().endswith(".pdf"):
+            name += ".pdf"
+        fid, created = service.store_pdf(data, name, "upload", uploaded_by=user)
+        stored = True
+        doc = db[FILES].find_one({"_id": fid})
+        if doc.get("parserVersion", 0) < service.PARSER_VERSION:
+            summary = service.parse_stored_file(doc)
+        else:
+            summary = service.file_summary(doc)
+        results.append({**summary, "new": created})
+    # 重新核对在后台进行；正在运行时，那次运行结束后会自动再核对一次
+    started = service.start_run("upload", user, fetch_email=False) if stored else False
+    return {"files": results, "rebuildStarted": started}

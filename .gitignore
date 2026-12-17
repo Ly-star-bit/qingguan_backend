@@ -120,5 +120,7 @@ JAVA-Aspose.Excel-24.7/
 file/inspection/
 # 时颖报关资料上传：暂存的压缩包和平台登录令牌
 file/shiying/
+# 7501 税单/账单核对：从邮箱抓取和手动上传的 PDF
+file/sop7501/
 # 本地 MongoDB 备份数据（不入库）
 mongo_backup/

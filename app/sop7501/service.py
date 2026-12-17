@@ -1,0 +1,706 @@
+"""7501 税单与报关行账单核对：抓邮件 → 保存 PDF → 识别 → 核对 → 写入两张登记表。
+
+由独立脚本 7501-sop-automation 移植，不再生成 Excel，结果存在 MongoDB，由页面 /business/sop7501 展示：
+  sop7501_files      每个 PDF 一条（_id = 文件内容的 SHA-256，同一文件只存一份），含识别结果和来源邮件
+  sop7501_emails     处理过的邮件（_id = Message-ID），用来去重；只记合格邮件和疑似相关的拦截邮件
+  sop7501_tax_rows   税单登记（原「税单登记.xlsx」Sheet1）
+  sop7501_bill_rows  税单及清关费账单登记（原「税单及清关费账单登记.xlsx」Sheet1）
+  sop7501_runs       每次运行的记录（抓了哪些邮件、拦截了哪些、识别失败的文件、核对结果统计）
+  sop7501_state      运行锁（_id=lock）、定时计划（_id=schedule）、当前核对说明和统计（_id=state）
+PDF 文件存在 qingguan_backend/file/sop7501/<SHA-256>.pdf（与启动目录无关，可用 SOP7501_FILE_DIR 改成其他绝对路径）。
+
+每次运行都用库里全部已识别的 PDF 重新核对（账单可能比 7501 先到），按固定主键更新登记表、再删掉
+不再出现的行，页面不会读到空表。Record Date 是第一次收到该 PDF 的日期，不随重新核对变化。
+同一时间只有一个运行（Mongo 锁，带过期时间，进程崩溃后锁会自动失效）。
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import threading
+import time
+import traceback
+import uuid
+from dataclasses import asdict, fields
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from loguru import logger
+from pymongo import ASCENDING, DESCENDING, ReplaceOne
+from pymongo.errors import DuplicateKeyError
+
+from app.db_mongo import db
+from app.sop7501 import mailbox
+from app.sop7501.pdf_parser import Parsed7501, ParsedInvoice, extract_mbl_from_filename, parse_pdf_file
+from app.sop7501.reconciler import BillRegisterRow, TaxRegisterRow, reconcile_all
+
+FILES = "sop7501_files"
+EMAILS = "sop7501_emails"
+TAX_ROWS = "sop7501_tax_rows"
+BILL_ROWS = "sop7501_bill_rows"
+RUNS = "sop7501_runs"
+STATE = "sop7501_state"
+
+# 识别逻辑改动后加 1：下次运行会重新识别所有 PDF
+PARSER_VERSION = 1
+# 默认放在后端代码目录下，不随启动目录变化（文件找不到会被记为识别失败）
+FILE_DIR = Path(os.getenv("SOP7501_FILE_DIR") or Path(__file__).resolve().parents[2] / "file" / "sop7501")
+INTERVAL_MINUTES = max(5, int(os.getenv("SOP7501_INTERVAL_MINUTES") or 30))
+# 第一次运行往回抓多少天的邮件；之后从上次成功抓取的日期往前 OVERLAP_DAYS 天开始搜（按 Message-ID 去重）
+BACKFILL_DAYS = max(1, int(os.getenv("SOP7501_BACKFILL_DAYS") or 30))
+OVERLAP_DAYS = 3
+MAX_PDF_ATTEMPTS = 3  # 附件内容不是 PDF（下载出错）时最多尝试几次
+LOCK_TTL = timedelta(minutes=20)
+MAX_LOGGED = 300  # 运行记录里每类明细最多保存多少条
+SCHEDULER_DISABLED = (os.getenv("SOP7501_SCHEDULER") or "").strip().lower() in ("0", "false", "off", "no")
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _aware(dt: Optional[datetime]) -> Optional[datetime]:
+    """Mongo 读出来的时间不带时区（存的是 UTC），补上 UTC。"""
+    if dt is None:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def iso(dt: Optional[datetime]) -> Optional[str]:
+    dt = _aware(dt)
+    return dt.isoformat() if dt else None
+
+
+def _day(dt: Optional[datetime]) -> Optional[str]:
+    """业务日期（收到日期、进口日期等）只保留年月日，按字符串返回，避免时区换算改变日期。"""
+    return dt.strftime("%Y-%m-%d") if isinstance(dt, (datetime, date)) else None
+
+
+def _local_day(dt: Optional[datetime]) -> Optional[str]:
+    dt = _aware(dt)
+    return dt.astimezone().strftime("%Y-%m-%d") if dt else None
+
+
+def _local_time(dt: Optional[datetime]) -> Optional[str]:
+    """邮件时间（已是服务器本地时间、不带时区）转成显示用的字符串。"""
+    return dt.strftime("%Y-%m-%d %H:%M") if isinstance(dt, datetime) else None
+
+
+def file_path(file_id: str) -> Path:
+    return FILE_DIR / f"{file_id}.pdf"
+
+
+_indexes_ready = False
+
+
+def ensure_indexes() -> None:
+    global _indexes_ready
+    if _indexes_ready:
+        return
+    db[TAX_ROWS].create_index([("receivedDate", DESCENDING), ("entryNumber", ASCENDING)])
+    db[TAX_ROWS].create_index("gen")
+    db[BILL_ROWS].create_index([("recordDate", DESCENDING), ("invoiceNo", DESCENDING)])
+    db[BILL_ROWS].create_index("checkResult")
+    db[BILL_ROWS].create_index("gen")
+    db[FILES].create_index("parserVersion")
+    db[RUNS].create_index([("startedAt", DESCENDING)])
+    _indexes_ready = True
+
+
+# ---------------------------------------------------------------- 运行锁
+
+
+def _acquire_lock(token: str) -> bool:
+    now = _now()
+    try:
+        db[STATE].find_one_and_update(
+            {"_id": "lock", "$or": [{"owner": None}, {"expiresAt": {"$lt": now}}]},
+            {"$set": {"owner": token, "acquiredAt": now, "expiresAt": now + LOCK_TTL}},
+            upsert=True,
+        )
+        return True
+    except DuplicateKeyError:
+        # 锁文档存在且未过期：已有运行在进行
+        return False
+
+
+def _touch_lock(token: str) -> None:
+    res = db[STATE].update_one({"_id": "lock", "owner": token}, {"$set": {"expiresAt": _now() + LOCK_TTL}})
+    if not res.matched_count:
+        logger.warning("7501 核对：运行锁已失效（可能超时被其他运行接管）")
+
+
+def _release_lock(token: str) -> None:
+    db[STATE].update_one({"_id": "lock", "owner": token}, {"$set": {"owner": None, "expiresAt": None}})
+
+
+def lock_status() -> Dict[str, Any]:
+    lock = db[STATE].find_one({"_id": "lock"}) or {}
+    exp = _aware(lock.get("expiresAt"))
+    running = bool(lock.get("owner")) and exp is not None and exp > _now()
+    return {"running": running, "since": iso(lock.get("acquiredAt")) if running else None}
+
+
+def _request_rerun() -> None:
+    db[STATE].update_one({"_id": "state"}, {"$set": {"rerunRequested": True}}, upsert=True)
+
+
+def _take_rerun_request() -> bool:
+    return bool(db[STATE].find_one_and_update(
+        {"_id": "state", "rerunRequested": True}, {"$set": {"rerunRequested": False}}
+    ))
+
+
+# ---------------------------------------------------------------- 文件
+
+
+def store_pdf(
+    data: bytes,
+    name: str,
+    source: str,
+    email_ref: Optional[Dict[str, Any]] = None,
+    uploaded_by: Optional[str] = None,
+) -> Tuple[str, bool]:
+    """保存 PDF，返回 (文件ID, 是否新文件)。内容相同的文件只存一份，再次出现时只补记来源邮件。"""
+    fid = hashlib.sha256(data).hexdigest()
+    path = file_path(fid)
+    if not path.is_file():
+        FILE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    doc = {
+        "_id": fid,
+        "name": name,
+        "size": len(data),
+        "source": source,
+        "emails": [email_ref] if email_ref else [],
+        "uploadedBy": uploaded_by,
+        "createdAt": _now(),
+        "kind": "pending",
+        "parserVersion": 0,
+    }
+    try:
+        db[FILES].insert_one(doc)
+        return fid, True
+    except DuplicateKeyError:
+        pass
+    if email_ref:
+        # 原来是手动上传的（没有来源邮件）：补上邮件后要按邮件日期和运单号重新识别
+        res = db[FILES].update_one(
+            {"_id": fid, "emails": {"$size": 0}},
+            {"$push": {"emails": email_ref}, "$set": {"parserVersion": 0}},
+        )
+        if not res.matched_count:
+            db[FILES].update_one({"_id": fid, "emails.key": {"$ne": email_ref["key"]}}, {"$push": {"emails": email_ref}})
+    return fid, False
+
+
+def _filter_fields(cls, d: Dict[str, Any]) -> Dict[str, Any]:
+    names = {f.name for f in fields(cls)}
+    return {k: v for k, v in d.items() if k in names}
+
+
+def _items(records: List[Dict[str, Any]], invoices: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """识别结果的简要内容（页面上显示用）。"""
+    if invoices:
+        return [
+            {"invoiceNo": i.get("invoice_no"), "entryNumber": i.get("entry_number"),
+             "customsDutyAndFees": i.get("customs_duty_and_fees"), "total": i.get("total")}
+            for i in invoices
+        ]
+    return [
+        {"entryNumber": r.get("entry_number"), "awb": r.get("awb_core"), "total": r.get("total"), "isDraft": r.get("is_draft")}
+        for r in records
+    ]
+
+
+def file_summary(doc: Dict[str, Any]) -> Dict[str, Any]:
+    """已识别文件的摘要，格式与 parse_stored_file 的返回值相同。"""
+    out = {"fileId": doc["_id"], "name": doc.get("name"), "kind": doc.get("kind")}
+    if doc.get("parseError"):
+        out["error"] = doc["parseError"]
+    items = _items(doc.get("records") or [], doc.get("invoices") or [])
+    if items:
+        out["items"] = items
+    return out
+
+
+def parse_stored_file(doc: Dict[str, Any]) -> Dict[str, Any]:
+    """识别一个已保存的 PDF，结果写回 sop7501_files，返回识别摘要。"""
+    fid = doc["_id"]
+    path = file_path(fid)
+    emails = sorted(doc.get("emails") or [], key=lambda e: e.get("receivedAt") or datetime.max)
+    first = emails[0] if emails else {}
+    received = first.get("receivedAt")
+    mbl = first.get("mbl") or extract_mbl_from_filename(doc.get("name") or "")
+    summary: Dict[str, Any] = {"fileId": fid, "name": doc.get("name")}
+    try:
+        if not path.is_file():
+            raise FileNotFoundError("PDF 文件不存在")
+        recs, invs, kind = parse_pdf_file(str(path), override_received_date=received, override_mbl=mbl or None)
+        # 识别时用的是 <SHA-256>.pdf，换回页面显示的文件名（核对说明、附件名都用它）
+        for r in [*recs, *invs]:
+            r.filename = doc.get("name") or r.filename
+            r.source_path = fid
+        update = {
+            "kind": kind,
+            "records": [asdict(r) for r in recs],
+            "invoices": [asdict(i) for i in invs],
+            "parseError": None,
+        }
+        summary.update(kind=kind)
+        items = _items(update["records"], update["invoices"])
+        if items:
+            summary["items"] = items
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"7501 核对：识别 PDF 失败 {doc.get('name')}: {e}")
+        update = {"kind": "error", "records": [], "invoices": [], "parseError": str(e)[:500]}
+        summary.update(kind="error", error=str(e)[:500])
+    update.update(parserVersion=PARSER_VERSION, parsedAt=_now())
+    db[FILES].update_one({"_id": fid}, {"$set": update})
+    return summary
+
+
+def _parse_pending(token: Optional[str]) -> Dict[str, Any]:
+    parsed: List[Dict[str, Any]] = []
+    for doc in db[FILES].find({"parserVersion": {"$lt": PARSER_VERSION}}).sort("createdAt", ASCENDING):
+        parsed.append(parse_stored_file(doc))
+        if token:
+            _touch_lock(token)
+    return {
+        "count": len(parsed),
+        "failed": [p for p in parsed if p.get("kind") == "error"][:MAX_LOGGED],
+        "unknown": [p["name"] for p in parsed if p.get("kind") == "unknown"][:MAX_LOGGED],
+        "files": [p for p in parsed if p.get("kind") in ("7501", "invoice")][:MAX_LOGGED],
+    }
+
+
+# ---------------------------------------------------------------- 邮件
+
+
+def _fetch_mail(cfg: mailbox.MailConfig, run_id: str, token: str) -> Dict[str, Any]:
+    started = _now()
+    state = db[STATE].find_one({"_id": "state"}) or {}
+    stats: Dict[str, Any] = {
+        "mode": "", "since": None, "afterUid": None, "scanned": 0, "matched": 0,
+        "savedFiles": 0, "newFiles": 0, "badPdf": [], "rejected": [], "rejectedOther": 0, "gone": 0, "emails": [],
+    }
+    with mailbox.Mailbox(cfg) as mb:
+        # 同一个收件箱（UIDVALIDITY 不变）只读上次之后的新邮件；第一次或收件箱重建后按日期往回搜
+        prev_max = int(state.get("mailMaxUid") or 0) if state.get("mailUidValidity") == mb.uidvalidity else 0
+        if prev_max:
+            stats.update(mode="incremental", afterUid=prev_max)
+            uids = mb.search_after_uid(prev_max)
+        else:
+            last_ok = _aware(state.get("mailOkAt"))
+            today = datetime.now().date()
+            since = (last_ok.astimezone().date() - timedelta(days=OVERLAP_DAYS)) if last_ok else today - timedelta(days=BACKFILL_DAYS)
+            stats.update(mode="since", since=since.isoformat())
+            uids = mb.search_since(since)
+        new_max = max([prev_max, *(int(u) for u in uids)])
+        # 上次附件下载出错、等待重试的邮件
+        in_batch = set(uids)
+        retry = [
+            d["uid"].encode() for d in db[EMAILS].find({"status": "retry", "uidValidity": mb.uidvalidity}, {"uid": 1})
+            if d.get("uid") and d["uid"].encode() not in in_batch
+        ]
+        # 第一次往回补抓时邮件很多（30 天约 1 万封，读邮件头约 5 分钟），边读边续锁
+        headers: List[mailbox.MailHeader] = []
+        for h in mb.headers(uids + retry):
+            headers.append(h)
+            if len(headers) % mailbox.HEADER_BATCH == 0:
+                _touch_lock(token)
+        stats["scanned"] = len(headers)
+        keys = list({h.key for h in headers})
+        known = {
+            d["_id"] for d in db[EMAILS].find({"_id": {"$in": keys}, "status": {"$ne": "retry"}}, {"_id": 1})
+        } if keys else set()
+
+        matched: List[Tuple[mailbox.MailHeader, str]] = []
+        seen = set(known)
+        for h in headers:
+            if h.key in seen:
+                continue
+            seen.add(h.key)
+            kind, reason = mailbox.evaluate_sop_email_filter(h.from_addr, h.subject, cfg)
+            if kind:
+                matched.append((h, kind))
+            elif mailbox.is_near_miss(h.from_addr, h.subject):
+                item = {"subject": h.subject, "from": h.from_addr, "reason": reason}
+                if len(stats["rejected"]) < MAX_LOGGED:
+                    stats["rejected"].append({**item, "receivedAt": _local_time(h.received_at)})
+                db[EMAILS].update_one(
+                    {"_id": h.key},
+                    {"$setOnInsert": {
+                        **item, "receivedAt": h.received_at, "status": "rejected", "runId": run_id, "processedAt": _now(),
+                    }},
+                    upsert=True,
+                )
+            else:
+                stats["rejectedOther"] += 1
+        stats["matched"] = len(matched)
+
+        # 先处理较早的邮件，同一 PDF 的「收到日期」取最早那封
+        matched.sort(key=lambda m: m[0].received_at or datetime.max)
+        for h, kind in matched:
+            msg = mb.fetch_message(h.uid)
+            if msg is None:
+                # 读邮件头之后被删除或移走了，不记为已处理
+                stats["gone"] += 1
+                continue
+            body = mailbox.extract_email_body(msg)
+            files, bad = [], []
+            for att in mailbox.pdf_attachments(msg):
+                if not mailbox.looks_like_pdf(att.payload):
+                    bad.append(att.original_name)
+                    continue
+                mbl = mailbox.extract_mbl_for_sop(h.subject, body, att.original_name)
+                name = (
+                    mailbox.build_sop_attachment_name(mbl, att.original_name)
+                    if kind == "7501" else mailbox.safe_filename(att.original_name)
+                )
+                ref = {
+                    "key": h.key, "kind": kind, "subject": h.subject, "from": h.from_addr,
+                    "receivedAt": h.received_at, "mbl": mbl, "originalName": att.original_name,
+                }
+                fid, created = store_pdf(att.payload, name, "email", email_ref=ref)
+                files.append({"fileId": fid, "name": name, "new": created})
+                stats["savedFiles"] += 1
+                stats["newFiles"] += int(created)
+            doc = {
+                "kind": kind, "subject": h.subject, "from": h.from_addr, "receivedAt": h.received_at,
+                "uid": h.uid.decode(), "uidValidity": mb.uidvalidity, "runId": run_id, "processedAt": _now(),
+            }
+            if bad:
+                # 附件内容不是 PDF（多为下载出错）：之后的运行再试，最多 MAX_PDF_ATTEMPTS 次
+                prev = db[EMAILS].find_one({"_id": h.key}, {"attempts": 1, "files": 1}) or {}
+                attempts = int(prev.get("attempts") or 0) + 1
+                doc.update(status="retry" if attempts < MAX_PDF_ATTEMPTS else "bad_pdf", attempts=attempts)
+                stats["badPdf"].append({"subject": h.subject, "files": bad, "attempts": attempts})
+                file_ids = list(dict.fromkeys([*(prev.get("files") or []), *(f["fileId"] for f in files)]))
+            else:
+                doc["status"] = "saved" if files else "no_pdf"
+                file_ids = [f["fileId"] for f in files]
+            db[EMAILS].update_one({"_id": h.key}, {"$set": {**doc, "files": file_ids}}, upsert=True)
+            if len(stats["emails"]) < MAX_LOGGED:
+                stats["emails"].append({
+                    "subject": h.subject, "from": h.from_addr, "receivedAt": _local_time(h.received_at),
+                    "kind": kind, "files": files, "badFiles": bad,
+                })
+            _touch_lock(token)
+    db[STATE].update_one(
+        {"_id": "state"},
+        {"$set": {"mailOkAt": started, "mailMaxUid": new_max, "mailUidValidity": mb.uidvalidity}},
+        upsert=True,
+    )
+    return stats
+
+
+# ---------------------------------------------------------------- 核对、写入登记表
+
+
+def _tax_doc(tr: TaxRegisterRow, created: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "awb": tr.awb,
+        "receivedDate": _day(tr.received_date),
+        "transportMode": tr.transport_mode,
+        "attachmentName": tr.attachment_name,
+        "fileId": tr.file_id,
+        "entryNumber": tr.entry_number,
+        "portCode": tr.port_code,
+        "blOrAwb": tr.bl_or_awb,
+        "ior": tr.ior,
+        "importDate": _day(tr.import_date),
+        "declarantDate": _day(tr.declarant_date),
+        "total": tr.total,
+        "duty": tr.duty,
+        "tax": tr.tax,
+        "other": tr.other,
+        "recordDate": _local_day(created.get(tr.file_id)) or _local_day(_now()),
+        "reference": tr.reference,
+        "verification": tr.verification,
+        "extraLinesOver5": tr.extra_lines_over_5,
+        "hasVersionConflict": tr.has_version_conflict,
+        "isDraft": tr.is_draft,
+        "lineCount": tr.line_count,
+    }
+
+
+def _bill_doc(br: BillRegisterRow, inv_dates: Dict[Tuple[str, str], Optional[datetime]], created: Dict[str, Any]) -> Dict[str, Any]:
+    service = round(br.customs_clearance + (br.exam_handling or 0.0) + br.other_service_fees, 2)
+    return {
+        "checkResult": br.check_result,
+        "mawb": br.mawb,
+        "entryNumber": br.entry_number,
+        "invoiceNo": br.invoice_no,
+        "mpf": br.mpf,
+        "hmf": br.hmf,
+        "cottonFee": br.cotton_fee,
+        "duty": br.duty,
+        "tax": br.tax,
+        "customsClearance": br.customs_clearance,
+        "customsDutyAndFees": br.customs_duty_and_fees,
+        "total": br.total,
+        "invoiceDateRaw": br.invoice_date_raw,
+        "invoiceDate": _day(inv_dates.get((br.file_id, br.invoice_no))),
+        "attachmentName": br.attachment_name,
+        "fileId": br.file_id,
+        "laceyAct": br.lacey_act,
+        "tscaFee": br.tsca_fee,
+        "fdaFee": br.fda_fee,
+        "examHandling": br.exam_handling,
+        "diffNote": br.diff_note,
+        "inquiryDraft": br.inquiry_draft,
+        "extraLinesBilled": br.extra_lines_billed,
+        "otherServiceFees": br.other_service_fees,
+        "serviceFees": service,
+        "recordDate": _local_day(created.get(br.file_id)) or _local_day(_now()),
+    }
+
+
+def _replace_rows(collection: str, rows: List[Tuple[str, Dict[str, Any]]]) -> None:
+    """按主键整行替换，然后删掉本次没有生成的旧行（过程中页面读到的始终是完整的表）。"""
+    gen = uuid.uuid4().hex
+    ops = [ReplaceOne({"_id": key}, {**doc, "gen": gen}, upsert=True) for key, doc in rows]
+    for start in range(0, len(ops), 500):
+        db[collection].bulk_write(ops[start:start + 500], ordered=False)
+    db[collection].delete_many({"gen": {"$ne": gen}})
+
+
+def _unique_keys(keys: List[str]) -> List[str]:
+    seen: Dict[str, int] = {}
+    out = []
+    for k in keys:
+        n = seen.get(k, 0)
+        seen[k] = n + 1
+        out.append(k if n == 0 else f"{k}#{n + 1}")
+    return out
+
+
+def _kpis(tax_docs: List[Dict[str, Any]], bill_docs: List[Dict[str, Any]], report, files: Dict[str, int]) -> Dict[str, Any]:
+    entries: Dict[str, Dict[str, Any]] = {}
+    for t in tax_docs:
+        entries.setdefault(t["entryNumber"], t)
+    confirmed = [t for t in entries.values() if not t["hasVersionConflict"] and not t["isDraft"]]
+    ok = [b for b in bill_docs if b["checkResult"] == "✓"]
+    pending = [b for b in bill_docs if b["checkResult"] == "待核"]
+    err = [b for b in bill_docs if b["checkResult"] == "❌"]
+    svc = sum(
+        b["customsClearance"] + (b["examHandling"] or 0) + (b["laceyAct"] or 0) + (b["tscaFee"] or 0)
+        + (b["fdaFee"] or 0) + b["otherServiceFees"]
+        for b in bill_docs
+    )
+    return {
+        "taxRows": len(tax_docs),
+        "entries": len(entries),
+        "confirmedEntries": len(confirmed),
+        "conflictEntries": sum(1 for t in entries.values() if t["hasVersionConflict"]),
+        "draftEntries": sum(1 for t in entries.values() if t["isDraft"] and not t["hasVersionConflict"]),
+        "taxPending": sum(1 for t in tax_docs if t["verification"] != "OK"),
+        "confirmedTotal": round(sum(t["total"] for t in confirmed), 2),
+        "confirmedDuty": round(sum(t["duty"] for t in confirmed), 2),
+        "confirmedOther": round(sum(t["other"] for t in confirmed), 2),
+        "billRows": len(bill_docs),
+        "billOk": len(ok),
+        "billPending": len(pending),
+        "billError": len(err),
+        "govOk": round(sum(b["customsDutyAndFees"] for b in ok), 2),
+        "govHold": round(sum(b["customsDutyAndFees"] for b in pending + err), 2),
+        "serviceFees": round(svc, 2),
+        "mergedDuplicate7501": report.skipped_duplicate_7501,
+        "skippedDuplicateInvoices": report.skipped_duplicate_invoices,
+        "files": files,
+    }
+
+
+def rebuild() -> Dict[str, Any]:
+    """用库里全部已识别的 PDF 重新核对，写入两张登记表和当前核对说明。"""
+    ensure_indexes()
+    docs = list(db[FILES].find(
+        {"parserVersion": PARSER_VERSION},
+        {"records": 1, "invoices": 1, "kind": 1, "name": 1, "createdAt": 1},
+    ).sort("createdAt", ASCENDING))
+    recs = [Parsed7501(**_filter_fields(Parsed7501, d)) for doc in docs for d in doc.get("records") or []]
+    invs = [ParsedInvoice(**_filter_fields(ParsedInvoice, d)) for doc in docs for d in doc.get("invoices") or []]
+    skipped = [doc["name"] for doc in docs if doc.get("kind") in ("unknown", "error")]
+    created = {doc["_id"]: doc.get("createdAt") for doc in docs}
+    inv_dates = {(i.sha256, i.invoice_no): i.invoice_date for i in invs}
+
+    report = reconcile_all(recs, invs, skipped_other_pdfs=skipped)
+
+    tax_docs = [_tax_doc(tr, created) for tr in report.tax_rows]
+    tax_keys = _unique_keys([f"{t['fileId']}:{t['entryNumber']}" for t in tax_docs])
+    bill_docs = [_bill_doc(br, inv_dates, created) for br in report.bill_rows]
+    bill_keys = _unique_keys([f"{b['fileId']}:{b['invoiceNo']}:{b['entryNumber']}" for b in bill_docs])
+    _replace_rows(TAX_ROWS, list(zip(tax_keys, tax_docs)))
+    _replace_rows(BILL_ROWS, list(zip(bill_keys, bill_docs)))
+
+    files = {"total": len(docs), "7501": 0, "invoice": 0, "unknown": 0, "error": 0}
+    for doc in docs:
+        k = doc.get("kind")
+        if k in files:
+            files[k] += 1
+    kpis = _kpis(tax_docs, bill_docs, report, files)
+    db[STATE].update_one(
+        {"_id": "state"},
+        {"$set": {
+            "kpis": kpis,
+            "conflictEntries": report.conflict_entries,
+            "auditEvents": [asdict(e) for e in report.audit_events],
+            "rebuiltAt": _now(),
+        }},
+        upsert=True,
+    )
+    return {
+        "taxRows": len(tax_docs), "billRows": len(bill_docs),
+        "billOk": kpis["billOk"], "billPending": kpis["billPending"], "billError": kpis["billError"],
+        "conflictEntries": report.conflict_entries,
+    }
+
+
+# ---------------------------------------------------------------- 运行
+
+
+def _execute(token: str, trigger: str, user: Optional[str], fetch_email: bool) -> str:
+    run_id = uuid.uuid4().hex
+    db[RUNS].insert_one({"_id": run_id, "trigger": trigger, "user": user, "status": "running", "startedAt": _now()})
+    result: Dict[str, Any] = {}
+    errors: List[str] = []
+    seconds: Dict[str, float] = {}
+    t0 = time.monotonic()
+    if fetch_email:
+        cfg = mailbox.config_from_env()
+        if cfg is None:
+            result["mail"] = {"skipped": "未配置邮箱账号（.env 中的 SOP7501_IMAP_USER / SOP7501_IMAP_PASS），本次只核对已有文件"}
+        else:
+            try:
+                result["mail"] = _fetch_mail(cfg, run_id, token)
+            except Exception as e:  # noqa: BLE001
+                # SOP：邮箱打不开就报告，不换邮箱、不猜数据；已有文件照常识别和核对
+                logger.error(f"7501 核对：抓取邮件失败 {traceback.format_exc()}")
+                errors.append(f"抓取邮件失败：{e}")
+                result["mail"] = {"error": str(e)[:500]}
+        seconds["mail"] = round(time.monotonic() - t0, 1)
+    try:
+        t1 = time.monotonic()
+        result["parse"] = _parse_pending(token)
+        seconds["parse"] = round(time.monotonic() - t1, 1)
+        t1 = time.monotonic()
+        result["rebuild"] = rebuild()
+        seconds["rebuild"] = round(time.monotonic() - t1, 1)
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"7501 核对：识别或核对失败 {traceback.format_exc()}")
+        errors.append(f"识别或核对失败：{e}")
+    status = "success" if not errors else ("error" if "rebuild" not in result else "partial")
+    db[RUNS].update_one(
+        {"_id": run_id},
+        {"$set": {**result, "seconds": seconds, "status": status, "error": "；".join(errors) or None, "finishedAt": _now()}},
+    )
+    logger.info(f"7501 核对运行完成 trigger={trigger} status={status} {result.get('rebuild') or ''}")
+    return run_id
+
+
+def _run_locked(token: str, trigger: str, user: Optional[str], fetch_email: bool) -> None:
+    try:
+        _execute(token, trigger, user, fetch_email)
+        # 运行期间有人上传了 PDF：再识别、核对一次（不再抓邮件）
+        while _take_rerun_request():
+            _execute(token, "upload", None, False)
+    except Exception:  # noqa: BLE001
+        logger.error(f"7501 核对运行出错 {traceback.format_exc()}")
+    finally:
+        _release_lock(token)
+
+
+def run_now(trigger: str, user: Optional[str] = None, fetch_email: bool = True) -> bool:
+    """在当前线程运行；已有运行在进行时返回 False。"""
+    token = uuid.uuid4().hex
+    if not _acquire_lock(token):
+        return False
+    _run_locked(token, trigger, user, fetch_email)
+    return True
+
+
+def start_run(trigger: str, user: Optional[str] = None, fetch_email: bool = True) -> bool:
+    """在后台线程运行，立即返回。已有运行在进行时返回 False（上传触发的会在那次运行结束后补跑）。"""
+    token = uuid.uuid4().hex
+    if not _acquire_lock(token):
+        if not fetch_email:
+            _request_rerun()
+        return False
+    threading.Thread(
+        target=_run_locked, args=(token, trigger, user, fetch_email), name="sop7501-run", daemon=True
+    ).start()
+    return True
+
+
+# ---------------------------------------------------------------- 定时任务
+
+_stop = threading.Event()
+_thread: Optional[threading.Thread] = None
+
+
+def _claim_schedule_slot() -> bool:
+    """多个后端进程时只有一个能领到本次定时运行。"""
+    now = _now()
+    try:
+        db[STATE].find_one_and_update(
+            {"_id": "schedule", "$or": [{"nextRunAt": None}, {"nextRunAt": {"$lte": now}}]},
+            {"$set": {"nextRunAt": now + timedelta(minutes=INTERVAL_MINUTES), "claimedAt": now}},
+            upsert=True,
+        )
+        return True
+    except DuplicateKeyError:
+        return False
+
+
+def _loop() -> None:
+    # 启动后等 1 分钟再开始，不拖慢后端启动
+    if _stop.wait(60):
+        return
+    while not _stop.is_set():
+        try:
+            if _claim_schedule_slot():
+                run_now("schedule")
+        except Exception:  # noqa: BLE001
+            logger.error(f"7501 核对定时任务出错 {traceback.format_exc()}")
+        _stop.wait(60)
+
+
+def scheduler_enabled() -> bool:
+    return not SCHEDULER_DISABLED and mailbox.config_from_env() is not None
+
+
+def start_scheduler() -> None:
+    """后端启动时调用。未配置邮箱或 SOP7501_SCHEDULER=0 时不启动。"""
+    global _thread
+    if not scheduler_enabled():
+        logger.info("7501 核对：未配置邮箱账号或已关闭定时任务，不启动定时抓取")
+        return
+    if _thread and _thread.is_alive():
+        return
+    try:
+        ensure_indexes()
+    except Exception:  # noqa: BLE001
+        logger.error(f"7501 核对：创建索引失败 {traceback.format_exc()}")
+    _stop.clear()
+    _thread = threading.Thread(target=_loop, name="sop7501-scheduler", daemon=True)
+    _thread.start()
+    logger.info(f"7501 核对：定时任务已启动，每 {INTERVAL_MINUTES} 分钟运行一次")
+
+
+def stop_scheduler() -> None:
+    _stop.set()
+
+
+def next_run_at() -> Optional[str]:
+    doc = db[STATE].find_one({"_id": "schedule"}) or {}
+    return iso(doc.get("nextRunAt"))
+
+
+if __name__ == "__main__":
+    # 手动运行一次（在 qingguan_backend 目录下）：python -m app.sop7501.service
+    ok = run_now("manual", "cli")
+    print("完成" if ok else "已有运行在进行，稍后再试")

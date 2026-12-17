@@ -48,6 +48,8 @@ from app.qingguan.apis.qingguan_all_router import qingguan_router
 from app.fentan.apis.all_fentan import fentan_router
 from app.inspection.apis.inspection import inspection_router
 from app.shiying.apis.shiying import shiying_router
+from app.sop7501.apis.sop7501 import sop7501_router
+from app.sop7501.service import start_scheduler as start_sop7501, stop_scheduler as stop_sop7501
 from app.route_17track.apis.route_17track import router_17track
 from app.skudetail.apis.skudetail import skudetail_router
 from app.api_keys.apis.api_keys import api_key_router
@@ -119,7 +121,10 @@ async def lifespan(app: FastAPI):
     # scheduler.start()
     # 统一认证中心的离职停用等事件（未配置 OIDC_EVENTS_HOST 时不订阅）
     start_identity_events()
+    # 7501 税单/账单核对：每 30 分钟抓取 customs 邮箱（未配置 SOP7501_IMAP_* 时不启动）
+    start_sop7501()
     yield
+    stop_sop7501()
     stop_identity_events()
     # if jpype.isJVMStarted():
     #     jpype.shutdownJVM()
@@ -151,6 +156,7 @@ app.include_router(permission_item_router, prefix="/api")
 app.include_router(tool_auto_router, prefix="/api")
 app.include_router(inspection_router, prefix="/api")
 app.include_router(shiying_router, prefix="/api")
+app.include_router(sop7501_router, prefix="/api")
 # 挂载静态文件
 mount_static_files(app)
 

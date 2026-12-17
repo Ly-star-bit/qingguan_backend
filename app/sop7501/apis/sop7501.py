@@ -134,7 +134,9 @@ def bill_rows(
     if rng:
         conds.append(rng)
     query = {"$and": conds} if conds else {}
-    return _page(BILL_ROWS, query, [("recordDate", -1), ("invoiceNo", -1), ("_id", 1)], page, page_size)
+    # 同一申报号的原账单、贷项、补开排在一起（组内按 原账单、/A、/B… 顺序）
+    sort = [("chainDate", -1), ("baseNo", -1), ("entryNumber", 1), ("chainSeq", 1), ("_id", 1)]
+    return _page(BILL_ROWS, query, sort, page, page_size)
 
 
 @sop7501_router.get("/logs", summary="7501核对：运行记录与拦截日志")

@@ -2,7 +2,8 @@
 
 过滤规则与独立脚本 7501-sop-automation/email_fetcher.py 一致：
 - 7501：实际发件人是 chb.sea@tlinklogistics.com 且主题含 TLL Entry Document；
-- 账单：主题含 INVOICE 且发件人是 @tlinklogistics.com；
+- 账单：主题含 INVOICE、CREDIT NOTE / MEMO（贷项）或 DEBIT NOTE / MEMO（借项）且发件人是 @tlinklogistics.com
+  （SOP 第 3 步：补账和贷项关联原账单。贷项单主题里没有 INVOICE，原脚本会把它拦掉）；
 - 主题以 Fw/Fwd/Re/转发/回复 开头的一律不算；配置的邮箱不是指定收件箱时直接报错，不换邮箱。
 与原脚本不同的是：始终以只读方式打开收件箱、用 BODY.PEEK 读取，不改变邮件的已读/未读状态；
 是否处理过按 Message-ID 记在数据库里（见 service.py），所以按日期（SINCE）搜索，不用 UNSEEN。
@@ -33,6 +34,7 @@ MBL_TEXT_RE = re.compile(r"\bMBL(?:\s*(?:No\.?|Number|#|:))?\s*[:#]?\s*([A-Za-z0
 # IMAP 的日期必须是英文月份；strftime("%b") 受系统区域设置影响，中文 Windows 上可能不是英文
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 _UID_RE = re.compile(rb"UID (\d+)")
+_ADJUST_SUBJECT_RE = re.compile(r"\b(?:CREDIT|DEBIT)\s+(?:NOTE|MEMO)\b", re.IGNORECASE)
 # 被拦截的邮件里，来自 T-Link 或主题含 TLL 的（多为同事转发的 7501 邮件）记入拦截日志，其余只计数
 _NEAR_MISS_RE = re.compile(r"\bTLL\b", re.IGNORECASE)
 HEADER_BATCH = 200
@@ -172,7 +174,8 @@ def evaluate_sop_email_filter(from_addr: str, subject: str, cfg: MailConfig) -> 
     required_sender = cfg.required_sender.strip().lower()
     if sender == required_sender and cfg.subject_kw.lower() in subj.lower():
         return "7501", ""
-    if cfg.invoice_subject_kw and cfg.invoice_subject_kw.lower() in subj.lower() and sender.endswith("@tlinklogistics.com"):
+    is_bill = (cfg.invoice_subject_kw and cfg.invoice_subject_kw.lower() in subj.lower()) or _ADJUST_SUBJECT_RE.search(subj)
+    if is_bill and sender.endswith("@tlinklogistics.com"):
         return "invoice", ""
     if sender != required_sender:
         return None, f"实际发件人({sender or '空'})不是 {cfg.required_sender}"

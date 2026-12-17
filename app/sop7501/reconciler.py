@@ -1,15 +1,20 @@
 """7501 税单与报关行账单的 SOP 核对：按 Entry 处理 7501 多版本、账单四向拆解、审计说明和问询话术。
 
-由独立脚本 7501-sop-automation/sop_reconciler.py 移植，规则保持一致，另修正两处：
+由独立脚本 7501-sop-automation/sop_reconciler.py 移植，规则保持一致，另修正：
 - 对应的 7501 只有草稿时，账单最多标「待核」（原来金额一致就标 ✓）；
 - 一张账单含多个 Entry 时，金额全部识别在第一个 Entry 上，所有行统一标「待核」并提示人工拆分
-  （原来第一个 Entry 拿整张账单的金额比对、其余 Entry 金额为 0，都会误报 ❌）。
+  （原来第一个 Entry 拿整张账单的金额比对、其余 Entry 金额为 0，都会误报 ❌）；
+- SOP 第 3 步「补账和贷项关联原账单，单列差额，不把原金额再记一遍」：同一申报号（BA00068612、
+  BA00068612/A 贷项、BA00068612/B 重开……）+ 同一 Entry 的单据作为一组，每张单据单列一行（贷项为负数），
+  政府税费按组求净额后只与 7501 比一次，组内各行显示同一核对结果；
+  组里没有原账单（早于抓取范围）时标「待核」；最后一张是贷项、还没重开时标「待核」；
+  整组都没有政府税费（只有查验费等服务费）时不涉及税单核对，标 ✓（2026-12-16 与使用方确认）。
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
@@ -69,6 +74,13 @@ class BillRegisterRow:
     other_service_fees: float = 0.0
     source_path: str = ""
     file_id: str = ""
+    base_no: str = ""  # 申报号（同组单据相同）
+    doc_type: str = "invoice"  # invoice / credit / debit
+    doc_role: str = "原账单"  # 原账单 / 贷项 / 借项 / 补开
+    chain_seq: int = 0  # 在组内的顺序（原账单、/A、/B…）
+    chain_size: int = 1  # 组内单据数
+    chain_net_gov: float = 0.0  # 组内政府税费净额（与 7501 比对的金额）
+    is_chain_head: bool = True  # 组内最后一张（问询话术只放在这一行）
 
 
 @dataclass
@@ -262,6 +274,159 @@ def resolve_7501_versions(
     return tax_rows, merged_count, conflict_entries, audit_events
 
 
+def _suffix_rank(suffix: str) -> int:
+    """原账单 0，/A 1，/B 2 … /Z 26，/AA 27 …"""
+    n = 0
+    for ch in suffix or "":
+        n = n * 26 + (ord(ch) - ord("A") + 1)
+    return n
+
+
+def _doc_role(inv: ParsedInvoice) -> str:
+    if inv.doc_type == "credit":
+        return "贷项"
+    if inv.doc_type == "debit":
+        return "借项"
+    return "补开" if inv.suffix else "原账单"
+
+
+def _net_invoice(docs: List[ParsedInvoice], base_no: str) -> ParsedInvoice:
+    """同一申报号的一组单据合成一张「净额账单」：金额按正负相加（贷项为负），用于与 7501 比对。"""
+    bills = [d for d in docs if d.doc_type != "credit"]
+    anchor = bills[-1] if bills else docs[-1]
+
+    def total_of(attr: str) -> float:
+        return round(sum(getattr(d, attr) for d in docs), 2)
+
+    # Duty / MPF 等明细：最后一张有政府税费的账单带 "Current Amounts" 时，它就是调整后的累计金额，直接用；否则按正负相加
+    gov_bills = [d for d in bills if d.has_gov_block]
+    breakdown_src = gov_bills[-1] if gov_bills and gov_bills[-1].current_amounts else None
+    breakdown = {
+        k: (getattr(breakdown_src, k) if breakdown_src else total_of(k))
+        for k in ("duty", "tax", "mpf", "hmf", "cotton_fee")
+    }
+    clearance_bills = [d for d in bills if d.customs_clearance > 0]
+    multi = max((d.entries_in_invoice for d in docs), key=len)
+    return replace(
+        anchor,
+        invoice_no=f"{base_no}（{'、'.join(d.invoice_no for d in docs)}）",
+        mawb=next((d.mawb for d in docs if d.mawb), anchor.mawb),
+        customs_duty_and_fees=total_of("customs_duty_and_fees"),
+        customs_clearance=total_of("customs_clearance"),
+        exam_handling=total_of("exam_handling"),
+        lacey_act=total_of("lacey_act"),
+        tsca_fee=total_of("tsca_fee"),
+        fda_fee=total_of("fda_fee"),
+        other_service_fees=total_of("other_service_fees"),
+        total=total_of("total"),
+        extra_lines_billed=clearance_bills[-1].extra_lines_billed if clearance_bills else 0,
+        extra_service_details=[],
+        warnings=[],
+        entries_in_invoice=list(multi),
+        is_credit_or_debit=False,
+        **breakdown,
+    )
+
+
+def _chain_summary(docs: List[ParsedInvoice], base_no: str, net: ParsedInvoice) -> str:
+    svc = round(
+        net.customs_clearance + net.exam_handling + net.lacey_act + net.tsca_fee + net.fda_fee + net.other_service_fees, 2
+    )
+    if not any(d.has_gov_block for d in docs):
+        steps = "、".join(f"{d.invoice_no} {_doc_role(d)} {d.total:+,.2f}" for d in docs)
+        return f"[补账/贷项关联] 申报号 {base_no} 共 {len(docs)} 张单据，服务费：{steps} → 净额 ${svc:,.2f}，不重复计入原金额。"
+    steps = "、".join(f"{d.invoice_no} {_doc_role(d)} {d.customs_duty_and_fees:+,.2f}" for d in docs)
+    return (
+        f"[补账/贷项关联] 申报号 {base_no} 共 {len(docs)} 张单据，政府税费：{steps} "
+        f"→ 净额 ${net.customs_duty_and_fees:,.2f}（服务费净额 ${svc:,.2f}）；按净额与 7501 核对，不重复计入原金额。"
+    )
+
+
+def _compare_with_7501(inv: ParsedInvoice, matched_taxes: List[TaxRegisterRow]) -> Tuple[str, str, List[str]]:
+    """账单（或同一申报号的净额）与对应 Entry 的 7501 比对，返回 (核对结果, 问询摘要, 差异说明)。规则与原脚本相同。"""
+    diff_parts: List[str] = []
+    multi_entries = inv.entries_in_invoice if len(inv.entries_in_invoice) > 1 else []
+
+    if multi_entries:
+        check_result = "待核"
+        registered = (
+            "该Entry税单登记：" + " / ".join(f"${t.total:,.2f}" for t in matched_taxes)
+            if matched_taxes else "该Entry税单登记表暂无对应7501"
+        )
+        reason = f"单张账单包含 {len(multi_entries)} 个 Entry（{', '.join(multi_entries)}），需人工拆分各 Entry 费用后再核对"
+        diff_parts.append(
+            f"[多Entry账单待拆分] {inv.invoice_no} 含 {len(multi_entries)} 个 Entry（{', '.join(multi_entries)}），"
+            f"识别出的金额全部记在第一个 Entry 上，不能直接与单个 Entry 的 7501 比对；{registered}。"
+        )
+    elif not matched_taxes:
+        check_result = "待核"
+        reason = f"税单登记表暂未找到 {inv.entry_number or '该Entry'} 对应7501"
+        diff_parts.append(
+            f"[税单未登记] {inv.mawb}；{inv.entry_number or '无Entry'}；税单登记表无对应记录，请查来源并补充7501后再核对（不提前入账/不标已付款）。"
+        )
+    elif len(matched_taxes) > 1:
+        check_result = "待核"
+        sorted_vers = sorted(matched_taxes, key=lambda x: x.total)
+        ver_desc = " / ".join(f"${v.total:,.2f}" for v in sorted_vers)
+        high_v = sorted_vers[-1]
+        gap_high = round(high_v.total - inv.customs_duty_and_fees, 2)
+        svc_fees = round(inv.customs_clearance + inv.exam_handling + inv.other_service_fees, 2)
+        reason = f"同Entry有{len(sorted_vers)}版7501({ver_desc})，账单政府税费 ${inv.customs_duty_and_fees:,.2f}，与高版差 ${abs(gap_high):,.2f}"
+        diff_parts.append(
+            f"[多版本7501冲突待核] 同Entry存在{len(sorted_vers)}版7501（{ver_desc}），"
+            f"账单政府税费小计 ${inv.customs_duty_and_fees:,.2f}（与高版差 ${abs(gap_high):,.2f}）。"
+            f"未查清前不按较高/较新版入账、不标已付款；服务费(${svc_fees:,.2f})不冲抵税差。"
+            "请向报关行索要：1)ACE当前接受版本 2)是否有PSC 3)结算状态 4)实收/退/补凭证。"
+        )
+    else:
+        tr = matched_taxes[0]
+        duty_diff = round(inv.duty - tr.duty, 2)
+        inv_other = round(inv.mpf + inv.hmf + inv.cotton_fee, 2)
+        other_diff = round(inv_other - tr.other, 2)
+        gov_diff = round(inv.customs_duty_and_fees - tr.total, 2)
+
+        tax_mismatch = abs(gov_diff) >= 0.01 or abs(duty_diff) >= 0.01 or abs(other_diff) >= 0.01
+        extra_mismatch = inv.extra_lines_billed > tr.extra_lines_over_5
+
+        if tr.is_draft:
+            check_result = "待核"
+            reason = f"对应 7501 只有草稿（{tr.attachment_name}），收到正式版前不核销"
+            diff_parts.append(
+                f"[7501仅草稿] {inv.mawb}；{inv.entry_number}；USD（账单/草稿7501/差额）："
+                f"税费总额 {inv.customs_duty_and_fees:.2f}/{tr.total:.2f}/{gov_diff:+.2f}；"
+                "草稿不能作为正式税单，请向报关行索要 ACE 正式版 7501 后再核对。"
+            )
+        elif tax_mismatch:
+            check_result = "❌"
+            reason = f"账单政府税费 ${inv.customs_duty_and_fees:,.2f} 与7501 ${tr.total:,.2f} 相差 {gov_diff:+.2f}"
+            diff_parts.append(
+                f"[税费差异] {inv.mawb}；{inv.entry_number}；USD（账单/7501/差额）："
+                f"Duty {inv.duty:.2f}/{tr.duty:.2f}/{duty_diff:+.2f}；"
+                f"Other税费 {inv_other:.2f}/{tr.other:.2f}/{other_diff:+.2f}；"
+                f"税费总额 {inv.customs_duty_and_fees:.2f}/{tr.total:.2f}/{gov_diff:+.2f}；"
+                "原因/版本待核，不覆盖且不按高额入账，请向报关行索要ACE当前版本/PSC/结算状态/实付凭证。"
+            )
+        elif extra_mismatch:
+            check_result = "待核"
+            reason = f"税额一致(${inv.customs_duty_and_fees:,.2f})，但超行费加收{inv.extra_lines_billed}行，7501仅见{tr.line_count}行"
+        else:
+            check_result = "✓"
+            reason = ""
+
+        if extra_mismatch:
+            extra_fee = inv.extra_lines_billed * 3
+            diff_parts.append(
+                f"[超行费待核] 账单计费{5 + inv.extra_lines_billed}行、加收{inv.extra_lines_billed}×$3=${extra_fee}；"
+                f"当前7501第31格共{tr.line_count}行（超5行数={tr.extra_lines_over_5}），待核实续页与行数口径。"
+            )
+
+    if inv.exam_handling > 0 and check_result != "✓":
+        diff_parts.append(f"[服务费提示] 查验操作费 ${inv.exam_handling:.2f} 属服务费，不可冲抵税差，需另核查验凭证。")
+
+
+    return check_result, reason, diff_parts
+
+
 def reconcile_all(
     parsed_7501s: List[Parsed7501],
     parsed_invoices: List[ParsedInvoice],
@@ -297,125 +462,93 @@ def reconcile_all(
         unique_invoices.append(inv)
 
     bill_rows: List[BillRegisterRow] = []
+    # SOP 第 3 步：同一申报号 + 同一 Entry 的原账单、贷项、补开作为一组，按组求净额后与 7501 比一次
+    # 不按供应商分组：T-Link 的贷项单上没有公司名（识别为 UNKNOWN BROKER），但写明 "CANCELS … INVOICE 申报号"
+    chains: Dict[Tuple[str, str], List[ParsedInvoice]] = defaultdict(list)
     for inv in unique_invoices:
-        diff_parts: List[str] = []
-        if inv.is_credit_or_debit:
-            diff_parts.append(f"[贷项/补账] 关联原账单 {inv.original_invoice_ref or '待确认'}，仅单列差额，不重记原额")
-        if inv.extra_service_details:
-            extra_desc = "；".join(f"{name}=${amt:.2f}" for name, amt in inv.extra_service_details)
-            diff_parts.append(f"[其他服务费明细] {extra_desc}")
-        if inv.warnings:
-            diff_parts.extend(f"[提示] {w}" for w in inv.warnings)
+        chains[(inv.base_no or inv.invoice_no, inv.entry_number)].append(inv)
 
-        matched_taxes = tax_by_entry.get(inv.entry_number, []) if inv.entry_number else []
-        multi_entries = inv.entries_in_invoice if len(inv.entries_in_invoice) > 1 else []
+    for (base_no, _), docs in chains.items():
+        docs.sort(key=lambda d: (_suffix_rank(d.suffix), d.invoice_date or datetime.min, d.doc_type != "credit"))
+        single = len(docs) == 1 and not docs[0].suffix and docs[0].doc_type == "invoice"
+        net = docs[0] if single else _net_invoice(docs, base_no)
+        matched_taxes = tax_by_entry.get(net.entry_number, []) if net.entry_number else []
+        has_gov = any(d.has_gov_block for d in docs)
+        has_original = any(not d.suffix and d.doc_type == "invoice" for d in docs)
+        chain_parts: List[str] = []
+        if not single:
+            chain_parts.append(_chain_summary(docs, base_no, net))
 
-        if multi_entries:
-            check_result = "待核"
-            registered = (
-                "该Entry税单登记：" + " / ".join(f"${t.total:,.2f}" for t in matched_taxes)
-                if matched_taxes else "该Entry税单登记表暂无对应7501"
+        if not has_gov:
+            check_result, reason = "✓", ""
+            chain_parts.append(
+                f"[仅服务费] 申报号 {base_no} 的单据只有服务费（报关/查验/其他），没有代垫政府税费，不涉及税单核对；金额计入服务费合计。"
             )
-            reason = f"单张账单包含 {len(multi_entries)} 个 Entry（{', '.join(multi_entries)}），需人工拆分各 Entry 费用后再核对"
-            diff_parts.append(
-                f"[多Entry账单待拆分] {inv.invoice_no} 含 {len(multi_entries)} 个 Entry（{', '.join(multi_entries)}），"
-                f"识别出的金额全部记在第一个 Entry 上，不能直接与单个 Entry 的 7501 比对；{registered}。"
-            )
-        elif not matched_taxes:
+            if not has_original:
+                chain_parts.append(f"[原账单未抓到] 未收到申报号 {base_no} 的原账单（可能早于抓取范围），本组只登记已收到的单据。")
+        elif not single and not has_original:
             check_result = "待核"
-            reason = f"税单登记表暂未找到 {inv.entry_number or '该Entry'} 对应7501"
-            diff_parts.append(
-                f"[税单未登记] {inv.mawb}；{inv.entry_number or '无Entry'}；税单登记表无对应记录，请查来源并补充7501后再核对（不提前入账/不标已付款）。"
+            reason = f"申报号 {base_no} 的原账单未抓到，无法计算净政府税费"
+            chain_parts.append(
+                f"[原账单未抓到] 只收到 {'、'.join(d.invoice_no for d in docs)}，未收到原账单 {base_no}（可能早于抓取范围），"
+                "无法计算本申报号的净政府税费；上传原账单 PDF 后会自动重新核对（不提前入账/不标已付款）。"
             )
-        elif len(matched_taxes) > 1:
+        elif docs[-1].doc_type == "credit":
             check_result = "待核"
-            sorted_vers = sorted(matched_taxes, key=lambda x: x.total)
-            ver_desc = " / ".join(f"${v.total:,.2f}" for v in sorted_vers)
-            high_v = sorted_vers[-1]
-            gap_high = round(high_v.total - inv.customs_duty_and_fees, 2)
-            svc_fees = round(inv.customs_clearance + inv.exam_handling + inv.other_service_fees, 2)
-            reason = f"同Entry有{len(sorted_vers)}版7501({ver_desc})，账单政府税费 ${inv.customs_duty_and_fees:,.2f}，与高版差 ${abs(gap_high):,.2f}"
-            diff_parts.append(
-                f"[多版本7501冲突待核] 同Entry存在{len(sorted_vers)}版7501（{ver_desc}），"
-                f"账单政府税费小计 ${inv.customs_duty_and_fees:,.2f}（与高版差 ${abs(gap_high):,.2f}）。"
-                f"未查清前不按较高/较新版入账、不标已付款；服务费(${svc_fees:,.2f})不冲抵税差。"
-                "请向报关行索要：1)ACE当前接受版本 2)是否有PSC 3)结算状态 4)实收/退/补凭证。"
+            reason = f"申报号 {base_no} 已被 {docs[-1].invoice_no} 冲销，尚未收到重开账单"
+            chain_parts.append(
+                f"[冲销待重开] 最后一张是贷项单 {docs[-1].invoice_no}，冲销后净政府税费 ${net.customs_duty_and_fees:,.2f}，"
+                "等收到重开账单后再与 7501 核对（不提前入账/不标已付款）。"
             )
         else:
-            tr = matched_taxes[0]
-            duty_diff = round(inv.duty - tr.duty, 2)
-            inv_other = round(inv.mpf + inv.hmf + inv.cotton_fee, 2)
-            other_diff = round(inv_other - tr.other, 2)
-            gov_diff = round(inv.customs_duty_and_fees - tr.total, 2)
+            check_result, reason, cmp_parts = _compare_with_7501(net, matched_taxes)
+            chain_parts.extend(cmp_parts)
 
-            tax_mismatch = abs(gov_diff) >= 0.01 or abs(duty_diff) >= 0.01 or abs(other_diff) >= 0.01
-            extra_mismatch = inv.extra_lines_billed > tr.extra_lines_over_5
-
-            if tr.is_draft:
-                check_result = "待核"
-                reason = f"对应 7501 只有草稿（{tr.attachment_name}），收到正式版前不核销"
-                diff_parts.append(
-                    f"[7501仅草稿] {inv.mawb}；{inv.entry_number}；USD（账单/草稿7501/差额）："
-                    f"税费总额 {inv.customs_duty_and_fees:.2f}/{tr.total:.2f}/{gov_diff:+.2f}；"
-                    "草稿不能作为正式税单，请向报关行索要 ACE 正式版 7501 后再核对。"
+        inquiry_draft = _build_inquiry_draft(net, reason) if check_result != "✓" else None
+        for seq, inv in enumerate(docs):
+            row_parts: List[str] = []
+            if inv.extra_service_details:
+                extra_desc = "；".join(f"{name}=${amt:.2f}" for name, amt in inv.extra_service_details)
+                row_parts.append(f"[其他服务费明细] {extra_desc}")
+            if inv.warnings:
+                row_parts.extend(f"[提示] {w}" for w in inv.warnings)
+            diff_parts = chain_parts + row_parts
+            is_head = seq == len(docs) - 1
+            bill_rows.append(
+                BillRegisterRow(
+                    check_result=check_result,
+                    mawb=inv.mawb,
+                    entry_number=inv.entry_number,
+                    invoice_no=inv.invoice_no,
+                    mpf=inv.mpf if inv.mpf else None,
+                    hmf=inv.hmf if inv.hmf else None,
+                    cotton_fee=inv.cotton_fee if inv.cotton_fee else None,
+                    duty=inv.duty,
+                    tax=inv.tax,
+                    customs_clearance=inv.customs_clearance,
+                    customs_duty_and_fees=inv.customs_duty_and_fees,
+                    total=inv.total,
+                    invoice_date_raw=inv.invoice_date_raw,
+                    attachment_name=inv.filename,
+                    lacey_act=inv.lacey_act if inv.lacey_act else None,
+                    tsca_fee=inv.tsca_fee if inv.tsca_fee else None,
+                    fda_fee=inv.fda_fee if inv.fda_fee else None,
+                    exam_handling=inv.exam_handling if inv.exam_handling else None,
+                    diff_note=" ".join(diff_parts) if diff_parts else None,
+                    inquiry_draft=inquiry_draft if is_head else None,
+                    extra_lines_billed=inv.extra_lines_billed,
+                    other_service_fees=inv.other_service_fees,
+                    source_path=inv.source_path,
+                    file_id=inv.sha256,
+                    base_no=base_no,
+                    doc_type=inv.doc_type,
+                    doc_role=_doc_role(inv),
+                    chain_seq=seq,
+                    chain_size=len(docs),
+                    chain_net_gov=net.customs_duty_and_fees,
+                    is_chain_head=is_head,
                 )
-            elif tax_mismatch:
-                check_result = "❌"
-                reason = f"账单政府税费 ${inv.customs_duty_and_fees:,.2f} 与7501 ${tr.total:,.2f} 相差 {gov_diff:+.2f}"
-                diff_parts.append(
-                    f"[税费差异] {inv.mawb}；{inv.entry_number}；USD（账单/7501/差额）："
-                    f"Duty {inv.duty:.2f}/{tr.duty:.2f}/{duty_diff:+.2f}；"
-                    f"Other税费 {inv_other:.2f}/{tr.other:.2f}/{other_diff:+.2f}；"
-                    f"税费总额 {inv.customs_duty_and_fees:.2f}/{tr.total:.2f}/{gov_diff:+.2f}；"
-                    "原因/版本待核，不覆盖且不按高额入账，请向报关行索要ACE当前版本/PSC/结算状态/实付凭证。"
-                )
-            elif extra_mismatch:
-                check_result = "待核"
-                reason = f"税额一致(${inv.customs_duty_and_fees:,.2f})，但超行费加收{inv.extra_lines_billed}行，7501仅见{tr.line_count}行"
-            else:
-                check_result = "✓"
-                reason = ""
-
-            if extra_mismatch:
-                extra_fee = inv.extra_lines_billed * 3
-                diff_parts.append(
-                    f"[超行费待核] 账单计费{5 + inv.extra_lines_billed}行、加收{inv.extra_lines_billed}×$3=${extra_fee}；"
-                    f"当前7501第31格共{tr.line_count}行（超5行数={tr.extra_lines_over_5}），待核实续页与行数口径。"
-                )
-
-        if inv.exam_handling > 0 and check_result != "✓":
-            diff_parts.append(f"[服务费提示] 查验操作费 ${inv.exam_handling:.2f} 属服务费，不可冲抵税差，需另核查验凭证。")
-
-        inquiry_draft = _build_inquiry_draft(inv, reason) if check_result != "✓" else None
-
-        bill_rows.append(
-            BillRegisterRow(
-                check_result=check_result,
-                mawb=inv.mawb,
-                entry_number=inv.entry_number,
-                invoice_no=inv.invoice_no,
-                mpf=inv.mpf if inv.mpf else None,
-                hmf=inv.hmf if inv.hmf else None,
-                cotton_fee=inv.cotton_fee if inv.cotton_fee else None,
-                duty=inv.duty,
-                tax=inv.tax,
-                customs_clearance=inv.customs_clearance,
-                customs_duty_and_fees=inv.customs_duty_and_fees,
-                total=inv.total,
-                invoice_date_raw=inv.invoice_date_raw,
-                attachment_name=inv.filename,
-                lacey_act=inv.lacey_act if inv.lacey_act else None,
-                tsca_fee=inv.tsca_fee if inv.tsca_fee else None,
-                fda_fee=inv.fda_fee if inv.fda_fee else None,
-                exam_handling=inv.exam_handling if inv.exam_handling else None,
-                diff_note=" ".join(diff_parts) if diff_parts else None,
-                inquiry_draft=inquiry_draft,
-                extra_lines_billed=inv.extra_lines_billed,
-                other_service_fees=inv.other_service_fees,
-                source_path=inv.source_path,
-                file_id=inv.sha256,
             )
-        )
 
     for skipped in skipped_other_pdfs or []:
         audit_events.append(AuditEvent("跳过非目标PDF", skipped, "已跳过", "非7501税单且非T-Link请款账单"))

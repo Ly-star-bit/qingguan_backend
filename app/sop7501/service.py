@@ -43,7 +43,11 @@ RUNS = "sop7501_runs"
 STATE = "sop7501_state"
 
 # 识别逻辑改动后加 1：下次运行会重新识别所有 PDF
-PARSER_VERSION = 1
+# 2：账单单号保留后缀、区分账单/贷项/借项、识别只有服务费的账单（SOP 第 3 步补账和贷项关联）
+PARSER_VERSION = 2
+# 邮件过滤规则改动后加 1：下次运行按 BACKFILL_DAYS 重新扫一遍，之前被拦截的邮件重新判断
+# 2：接收 T-Link 的 CREDIT NOTE / DEBIT NOTE（贷项、借项）邮件
+MAIL_FILTER_VERSION = 2
 # 默认放在后端代码目录下，不随启动目录变化（文件找不到会被记为识别失败）
 FILE_DIR = Path(os.getenv("SOP7501_FILE_DIR") or Path(__file__).resolve().parents[2] / "file" / "sop7501")
 INTERVAL_MINUTES = max(5, int(os.getenv("SOP7501_INTERVAL_MINUTES") or 30))
@@ -100,7 +104,7 @@ def ensure_indexes() -> None:
         return
     db[TAX_ROWS].create_index([("receivedDate", DESCENDING), ("entryNumber", ASCENDING)])
     db[TAX_ROWS].create_index("gen")
-    db[BILL_ROWS].create_index([("recordDate", DESCENDING), ("invoiceNo", DESCENDING)])
+    db[BILL_ROWS].create_index([("chainDate", DESCENDING), ("baseNo", DESCENDING), ("entryNumber", ASCENDING), ("chainSeq", ASCENDING)])
     db[BILL_ROWS].create_index("checkResult")
     db[BILL_ROWS].create_index("gen")
     db[FILES].create_index("parserVersion")
@@ -288,16 +292,21 @@ def _fetch_mail(cfg: mailbox.MailConfig, run_id: str, token: str) -> Dict[str, A
         "savedFiles": 0, "newFiles": 0, "badPdf": [], "rejected": [], "rejectedOther": 0, "gone": 0, "emails": [],
     }
     with mailbox.Mailbox(cfg) as mb:
-        # 同一个收件箱（UIDVALIDITY 不变）只读上次之后的新邮件；第一次或收件箱重建后按日期往回搜
+        # 同一个收件箱（UIDVALIDITY 不变）只读上次之后的新邮件；第一次或收件箱重建后按日期往回搜。
+        # 过滤规则升级后（MAIL_FILTER_VERSION）按 BACKFILL_DAYS 重扫一遍，之前被拦截的邮件重新判断
         prev_max = int(state.get("mailMaxUid") or 0) if state.get("mailUidValidity") == mb.uidvalidity else 0
-        if prev_max:
+        rescan = int(state.get("mailFilterVersion") or 1) < MAIL_FILTER_VERSION
+        today = datetime.now().date()
+        if prev_max and not rescan:
             stats.update(mode="incremental", afterUid=prev_max)
             uids = mb.search_after_uid(prev_max)
         else:
             last_ok = _aware(state.get("mailOkAt"))
-            today = datetime.now().date()
-            since = (last_ok.astimezone().date() - timedelta(days=OVERLAP_DAYS)) if last_ok else today - timedelta(days=BACKFILL_DAYS)
-            stats.update(mode="since", since=since.isoformat())
+            if last_ok and not rescan:
+                since = last_ok.astimezone().date() - timedelta(days=OVERLAP_DAYS)
+            else:
+                since = today - timedelta(days=BACKFILL_DAYS)
+            stats.update(mode="rescan" if (rescan and last_ok) else "since", since=since.isoformat())
             uids = mb.search_since(since)
         new_max = max([prev_max, *(int(u) for u in uids)])
         # 上次附件下载出错、等待重试的邮件
@@ -314,8 +323,10 @@ def _fetch_mail(cfg: mailbox.MailConfig, run_id: str, token: str) -> Dict[str, A
                 _touch_lock(token)
         stats["scanned"] = len(headers)
         keys = list({h.key for h in headers})
+        # 等待重试的邮件不算处理过；重扫时被拦截过的邮件也重新判断
+        redo = ["retry", "rejected"] if rescan else ["retry"]
         known = {
-            d["_id"] for d in db[EMAILS].find({"_id": {"$in": keys}, "status": {"$ne": "retry"}}, {"_id": 1})
+            d["_id"] for d in db[EMAILS].find({"_id": {"$in": keys}, "status": {"$nin": redo}}, {"_id": 1})
         } if keys else set()
 
         matched: List[Tuple[mailbox.MailHeader, str]] = []
@@ -329,15 +340,16 @@ def _fetch_mail(cfg: mailbox.MailConfig, run_id: str, token: str) -> Dict[str, A
                 matched.append((h, kind))
             elif mailbox.is_near_miss(h.from_addr, h.subject):
                 item = {"subject": h.subject, "from": h.from_addr, "reason": reason}
-                if len(stats["rejected"]) < MAX_LOGGED:
-                    stats["rejected"].append({**item, "receivedAt": _local_time(h.received_at)})
-                db[EMAILS].update_one(
+                res = db[EMAILS].update_one(
                     {"_id": h.key},
                     {"$setOnInsert": {
                         **item, "receivedAt": h.received_at, "status": "rejected", "runId": run_id, "processedAt": _now(),
                     }},
                     upsert=True,
                 )
+                # 重扫时以前拦截过的不再重复列出
+                if res.upserted_id is not None and len(stats["rejected"]) < MAX_LOGGED:
+                    stats["rejected"].append({**item, "receivedAt": _local_time(h.received_at)})
             else:
                 stats["rejectedOther"] += 1
         stats["matched"] = len(matched)
@@ -392,7 +404,10 @@ def _fetch_mail(cfg: mailbox.MailConfig, run_id: str, token: str) -> Dict[str, A
             _touch_lock(token)
     db[STATE].update_one(
         {"_id": "state"},
-        {"$set": {"mailOkAt": started, "mailMaxUid": new_max, "mailUidValidity": mb.uidvalidity}},
+        {"$set": {
+            "mailOkAt": started, "mailMaxUid": new_max, "mailUidValidity": mb.uidvalidity,
+            "mailFilterVersion": MAIL_FILTER_VERSION,
+        }},
         upsert=True,
     )
     return stats
@@ -457,6 +472,15 @@ def _bill_doc(br: BillRegisterRow, inv_dates: Dict[Tuple[str, str], Optional[dat
         "otherServiceFees": br.other_service_fees,
         "serviceFees": service,
         "recordDate": _local_day(created.get(br.file_id)) or _local_day(_now()),
+        # 同一申报号 + Entry 的原账单、贷项、补开为一组（SOP 第 3 步），组内核对结果相同
+        "baseNo": br.base_no,
+        "docType": br.doc_type,
+        "docRole": br.doc_role,
+        "chainKey": f"{br.base_no}|{br.entry_number}",
+        "chainSeq": br.chain_seq,
+        "chainSize": br.chain_size,
+        "chainNetGov": br.chain_net_gov,
+        "isChainHead": br.is_chain_head,
     }
 
 
@@ -484,9 +508,14 @@ def _kpis(tax_docs: List[Dict[str, Any]], bill_docs: List[Dict[str, Any]], repor
     for t in tax_docs:
         entries.setdefault(t["entryNumber"], t)
     confirmed = [t for t in entries.values() if not t["hasVersionConflict"] and not t["isDraft"]]
-    ok = [b for b in bill_docs if b["checkResult"] == "✓"]
-    pending = [b for b in bill_docs if b["checkResult"] == "待核"]
-    err = [b for b in bill_docs if b["checkResult"] == "❌"]
+    # 账单按组（同一申报号 + Entry）计数；金额按行相加，贷项为负，即组的净额，不重复计入原金额
+    chains: Dict[str, List[Dict[str, Any]]] = {}
+    for b in bill_docs:
+        chains.setdefault(b["chainKey"], []).append(b)
+    groups = {r: [c for c in chains.values() if c[0]["checkResult"] == r] for r in ("✓", "待核", "❌")}
+    ok = [b for c in groups["✓"] for b in c]
+    pending = [b for c in groups["待核"] for b in c]
+    err = [b for c in groups["❌"] for b in c]
     svc = sum(
         b["customsClearance"] + (b["examHandling"] or 0) + (b["laceyAct"] or 0) + (b["tscaFee"] or 0)
         + (b["fdaFee"] or 0) + b["otherServiceFees"]
@@ -503,9 +532,10 @@ def _kpis(tax_docs: List[Dict[str, Any]], bill_docs: List[Dict[str, Any]], repor
         "confirmedDuty": round(sum(t["duty"] for t in confirmed), 2),
         "confirmedOther": round(sum(t["other"] for t in confirmed), 2),
         "billRows": len(bill_docs),
-        "billOk": len(ok),
-        "billPending": len(pending),
-        "billError": len(err),
+        "billChains": len(chains),
+        "billOk": len(groups["✓"]),
+        "billPending": len(groups["待核"]),
+        "billError": len(groups["❌"]),
         "govOk": round(sum(b["customsDutyAndFees"] for b in ok), 2),
         "govHold": round(sum(b["customsDutyAndFees"] for b in pending + err), 2),
         "serviceFees": round(svc, 2),
@@ -533,6 +563,11 @@ def rebuild() -> Dict[str, Any]:
     tax_docs = [_tax_doc(tr, created) for tr in report.tax_rows]
     tax_keys = _unique_keys([f"{t['fileId']}:{t['entryNumber']}" for t in tax_docs])
     bill_docs = [_bill_doc(br, inv_dates, created) for br in report.bill_rows]
+    chain_dates: Dict[str, str] = {}
+    for b in bill_docs:
+        chain_dates[b["chainKey"]] = max(chain_dates.get(b["chainKey"]) or "", b["recordDate"] or "")
+    for b in bill_docs:
+        b["chainDate"] = chain_dates[b["chainKey"]]
     bill_keys = _unique_keys([f"{b['fileId']}:{b['invoiceNo']}:{b['entryNumber']}" for b in bill_docs])
     _replace_rows(TAX_ROWS, list(zip(tax_keys, tax_docs)))
     _replace_rows(BILL_ROWS, list(zip(bill_keys, bill_docs)))

@@ -1,7 +1,12 @@
 """按页面坐标识别 CBP Form 7501（Entry Summary + 续页）和报关行（T-Link）账单 PDF。
 
 由独立脚本 7501-sop-automation/pdf_parser.py 移植，识别逻辑保持一致；
-只增加了 ParsedInvoice.entries_in_invoice（一张账单里出现的全部 Entry），供核对时判断多 Entry 账单。
+增加的内容：
+- ParsedInvoice.entries_in_invoice：一张账单里出现的全部 Entry，供核对时判断多 Entry 账单；
+- 账单单号保留后缀（BA00068612/B），按标题区分账单 / 贷项（CREDIT NOTE）/ 借项（DEBIT NOTE），
+  供核对时把同一申报号的补账、贷项关联到原账单（SOP 第 3 步）；
+- 只有服务费（如查验费）的 T-Link 账单也识别，不再当成非目标 PDF 跳过（SOP：逐项拆出查验操作费和其他服务费）；
+- 贷项单的政府税费明细（Duty、MPF 等）按负数记，与括号里的 Customs Duty and Fees 一致。
 """
 
 from __future__ import annotations
@@ -24,6 +29,11 @@ DATE_RE = re.compile(r"\b(\d{2}/\d{2}/\d{2,4}|\d{4}-\d{2}-\d{2})\b")
 MONEY_TOKEN_RE = re.compile(r"^\(?[-+]?\$?\d[\d,]*\.\d{2}\)?-?$")
 MONEY_SEARCH_RE = re.compile(r"\(?[-+]?\$?\d[\d,]*\.\d{2}\)?-?")
 ENTRY_NO_RE = re.compile(r"\b\d[A-Z0-9]{2}-\d{7}-\d\b")
+# 账单标题：INVOICE / CREDIT NOTE / DEBIT NOTE + 申报号 + 可选后缀（/A、/B…表示同一申报号之后的补账、贷项、重开）
+BILL_TITLE_RE = re.compile(
+    r"^\s*(INVOICE|CREDIT\s+(?:NOTE|MEMO)|DEBIT\s+(?:NOTE|MEMO))\s+([A-Z]{2}\d{6,})(?:/([A-Z]{1,2}))?\b", re.MULTILINE
+)
+ADJUST_TITLE_RE = re.compile(r"\b(?:CREDIT|DEBIT)\s+(?:NOTE|MEMO)\b", re.IGNORECASE)
 
 
 def parse_date_str(val: Optional[str]) -> Optional[datetime]:
@@ -166,6 +176,12 @@ class ParsedInvoice:
     line_details_hash: str = ""
     warnings: List[str] = field(default_factory=list)
     entries_in_invoice: List[str] = field(default_factory=list)
+    doc_no: str = ""  # 单号，含后缀，如 BA00068612/B（与 invoice_no 相同）
+    base_no: str = ""  # 申报号（不含后缀），同一申报号的补账、贷项、重开据此关联
+    suffix: str = ""  # 后缀字母，原账单为空
+    doc_type: str = "invoice"  # invoice 账单 / credit 贷项 / debit 借项
+    has_gov_block: bool = False  # 是否有 Customs Duty and Fees（政府税费）这一项
+    current_amounts: bool = False  # 明细是 "Current Amounts"（调整后的累计金额），不是本单收取的金额
 
 
 def _words_in_rect(page: fitz.Page, x0: float, y0: float, x1: float, y1: float) -> List[Tuple[float, float, float, float, str]]:
@@ -427,19 +443,32 @@ def parse_invoice_pdf(doc: fitz.Document, file_path: str, sha256: str) -> List[P
     """Coordinate-aware parser for T-Link Broker Invoices (handles any QTY, Credit/Debit, unseen fees)."""
     full_text = "\n".join(page.get_text() for page in doc)
     upper_text = full_text.upper()
-    if "INVOICE" not in upper_text or (
+    is_titled_adjust = bool(ADJUST_TITLE_RE.search(full_text))
+    if ("INVOICE" not in upper_text and not is_titled_adjust) or (
         "CUSTOMS DUTY AND FEES" not in upper_text
         and "CUSTOMS CLEARANCE" not in upper_text
         and "CREDIT" not in upper_text
         and "DEBIT" not in upper_text
+        # 只有服务费的 T-Link 账单（如查验费）也有 CHARGES IN USD 费用表
+        and "CHARGES IN USD" not in upper_text
     ):
         return []
 
     warnings: List[str] = []
-    m_inv = re.search(r"(?:INVOICE|DECLARATION|CREDIT\s+(?:NOTE|MEMO)|DEBIT\s+(?:NOTE|MEMO))\s+([A-Z]{2}\d{6,})", full_text)
-    if not m_inv:
-        m_inv = re.search(r"\b([A-Z]{2}\d{6,})\b", full_text)
-    invoice_no = m_inv.group(1) if m_inv else os.path.splitext(os.path.basename(file_path))[0]
+    m_title = BILL_TITLE_RE.search(full_text)
+    if m_title:
+        title_kind, base_no, suffix = m_title.group(1).upper(), m_title.group(2), m_title.group(3) or ""
+    else:
+        m_inv = re.search(r"(?:INVOICE|DECLARATION|CREDIT\s+(?:NOTE|MEMO)|DEBIT\s+(?:NOTE|MEMO))\s+([A-Z]{2}\d{6,})", full_text)
+        if not m_inv:
+            m_inv = re.search(r"\b([A-Z]{2}\d{6,})\b", full_text)
+        base_no = m_inv.group(1) if m_inv else os.path.splitext(os.path.basename(file_path))[0]
+        m_suffix = re.search(rf"\b{re.escape(base_no)}/([A-Z]{{1,2}})\b", full_text)
+        suffix = m_suffix.group(1) if m_suffix else ""
+        m_adj = ADJUST_TITLE_RE.search(full_text)
+        title_kind = m_adj.group(0).upper() if m_adj else "INVOICE"
+    doc_type = "credit" if title_kind.startswith("CREDIT") else "debit" if title_kind.startswith("DEBIT") else "invoice"
+    invoice_no = f"{base_no}/{suffix}" if suffix else base_no
 
     m_idate = re.search(r"INVOICE\s+DATE\s+([^\n]+)", full_text)
     invoice_date_raw = m_idate.group(1).strip() if m_idate else ""
@@ -468,12 +497,13 @@ def parse_invoice_pdf(doc: fitz.Document, file_path: str, sha256: str) -> List[P
         warnings.append("账单内未识别到完整 Entry Number，仅可按运单线索排查")
         entries = [""]
 
-    is_credit = bool(re.search(r"CREDIT\s*(?:NOTE|MEMO)|贷项", full_text, re.IGNORECASE))
-    is_debit = bool(re.search(r"DEBIT\s*(?:NOTE|MEMO)|补账|SUPPLEMENT", full_text, re.IGNORECASE))
-    orig_ref = ""
-    if is_credit or is_debit:
-        other_invs = [x for x in re.findall(r"\b([A-Z]{2}\d{6,})\b", full_text) if x != invoice_no]
-        orig_ref = other_invs[0] if other_invs else ""
+    is_credit = doc_type == "credit"
+    is_debit = doc_type == "debit"
+    # 补账、贷项、重开都挂在同一申报号（原账单号）下
+    orig_ref = base_no if (suffix or doc_type != "invoice") else ""
+    current_amounts = bool(re.search(r"Current\s+Amounts", full_text, re.IGNORECASE))
+    # 单据上只要出现 Customs Duty and Fees 就算有政府税费（即使没识别出金额），避免识别失误被当成「仅服务费」
+    has_gov_block = "CUSTOMS DUTY AND FEES" in upper_text
 
     # Coordinate-based table parsing across pages
     mpf = hmf = cotton_fee = duty = tax = 0.0
@@ -525,6 +555,7 @@ def parse_invoice_pdf(doc: fitz.Document, file_path: str, sha256: str) -> List[P
                 elif "customs duty and fees" in d_low:
                     customs_duty_and_fees = round(customs_duty_and_fees + amt, 2)
                     in_gov_block = True
+                    has_gov_block = True
                 elif "exam handling" in d_low:
                     exam_handling = round(exam_handling + amt, 2)
                 elif "lacey act" in d_low:
@@ -571,6 +602,11 @@ def parse_invoice_pdf(doc: fitz.Document, file_path: str, sha256: str) -> List[P
 
     if customs_duty_and_fees == 0.0 and any((duty, tax, mpf, hmf, cotton_fee)):
         customs_duty_and_fees = round(duty + tax + mpf + hmf + cotton_fee, 2)
+        has_gov_block = True
+
+    # 贷项单里 Customs Duty and Fees 带括号（负数），下面的 Duty、MPF 等明细不带括号，按负数记
+    if is_credit and customs_duty_and_fees < 0:
+        duty, tax, mpf, hmf, cotton_fee = (-abs(v) for v in (duty, tax, mpf, hmf, cotton_fee))
 
     m_tot = re.search(r"TOTAL\s+USD\s+(\(?[-+]?\$?\d[\d,]*\.\d{2}\)?-?)", full_text, re.IGNORECASE)
     if not m_tot:
@@ -592,7 +628,9 @@ def parse_invoice_pdf(doc: fitz.Document, file_path: str, sha256: str) -> List[P
         warnings.append(f"账单自检预警：拆分费用合计=${split_total:.2f} 与账单Total=${total:.2f} 不一致")
 
     sub_gov_sum = round(duty + tax + mpf + hmf + cotton_fee, 2)
-    if customs_duty_and_fees != 0.0 and sub_gov_sum != 0.0 and abs(sub_gov_sum - customs_duty_and_fees) >= 0.02:
+    # "Current Amounts" 是调整后的累计金额，本来就不等于本单收取的 Customs Duty and Fees
+    if (not current_amounts and customs_duty_and_fees != 0.0 and sub_gov_sum != 0.0
+            and abs(sub_gov_sum - customs_duty_and_fees) >= 0.02):
         warnings.append(f"政府税费明细之和(${sub_gov_sum:.2f})与Customs Duty and Fees(${customs_duty_and_fees:.2f})不相等")
 
     details_raw = " | ".join(charges_lines_for_hash) if charges_lines_for_hash else full_text
@@ -635,6 +673,12 @@ def parse_invoice_pdf(doc: fitz.Document, file_path: str, sha256: str) -> List[P
                 line_details_hash=line_details_hash,
                 warnings=list(warnings),
                 entries_in_invoice=[e for e in entries if e],
+                doc_no=invoice_no,
+                base_no=base_no,
+                suffix=suffix,
+                doc_type=doc_type,
+                has_gov_block=has_gov_block,
+                current_amounts=current_amounts,
             )
         )
     return results
@@ -652,7 +696,7 @@ def parse_pdf_file(
     try:
         pdf_created_at = parse_pdf_creation_date(doc)
         first_txt = doc[0].get_text() if len(doc) > 0 else ""
-        if "INVOICE" in first_txt.upper() and (
+        if ("INVOICE" in first_txt.upper() or ADJUST_TITLE_RE.search(first_txt)) and (
             "CUSTOMS DUTY AND FEES" in first_txt.upper()
             or "CUSTOMS CLEARANCE" in first_txt.upper()
             or "CHARGES IN USD" in first_txt.upper()

@@ -74,25 +74,28 @@ def xiamen_zhixuan_fentan_execute(file_path: str):
     max_row = sheet.Cells.MaxRow
     max_col = sheet.Cells.MaxColumn  # 14
 
-    # 列索引（0-based）:
-    # 0: 单号, 1: 发货人, 2: 件数, 3: 重量kg, 4: 体积CBM
-    # 5: 目的港, 6: 日期, 7: 目的港2, 8: 附加费, 9: 附加费金额
-    # 10: 客户, 11: 合计, 12: 总合计, 13: A#大货号
+    # ========== 动态识别表头列索引（第4行，0-indexed 为 3） ==========
+    HEADER_ROW_IDX = 3
+    col_map = {}
+    for col in range(sheet.Cells.MaxColumn + 1):
+        val = sheet.Cells[HEADER_ROW_IDX, col].Value
+        if val is not None:
+            col_map[str(val).strip()] = col
 
-    COL_DANHAO = 0
-    COL_FAHUO = 1
-    COL_JIANSHU = 2
-    COL_ZHONGLIANG = 3
-    COL_TIJI = 4
-    COL_MUDIGANG = 5
-    COL_RIQI = 6
-    COL_MUDIGANG2 = 7
-    COL_FUJIAFEI = 8
-    COL_FUJIAFEI_JINE = 9
-    COL_KEHU = 10
-    COL_HEJI = 11
-    COL_ZONGHEJI = 12
-    COL_AHAO = 13
+    COL_DANHAO = col_map.get("工作号", col_map.get("单号", 0))
+    COL_FAHUO = col_map.get("委托人", col_map.get("发货人", 1))
+    COL_JIANSHU = col_map.get("件数", 2)
+    COL_ZHONGLIANG = col_map.get("重量", 3)
+    COL_TIJI = col_map.get("体积", 4)
+    COL_MUDIGANG = col_map.get("起运地", 5)
+    COL_RIQI = col_map.get("起运日期", 6)
+    COL_MUDIGANG2 = col_map.get("目的地", 7)
+
+    # 动态获取【总合计】列位置（默认12）
+    COL_ZONGHEJI = col_map.get("总合计", col_map.get("合计", 12))
+    # A#大货号通常在【总合计】的后一列，或者检查是否有A#表头
+    COL_AHAO = col_map.get("A#大货号", col_map.get("A#", col_map.get("大货号", COL_ZONGHEJI + 1)))
+    COL_KEHU = col_map.get("客户", 10)
 
     # ========== 按单号分组 ==========
     # 每个单号有多行，每行都有独立的A#和体积

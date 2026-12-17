@@ -6,17 +6,21 @@ import httpx
 import pulp as lp
 
 # API配置模板 (包含起始地、目的地和运输类型参数)
-API_URL_TEMPLATE = "http://47.103.138.130:8085/qingguan/{transport_endpoint}?get_all=true&username=admin&zishui=false&is_hidden=false&startland={startland}&destination={destination}"
+API_URL_TEMPLATE = "http://47.103.138.130:8085/api/qingguan/{transport_endpoint}/?get_all=true&username=admin&zishui=false&is_hidden=false&startland={startland}&destination={destination}"
 API_TOKEN = ""  # 请手动填入你的token
 
 
 def get_qingguan_access_token():
     with httpx.Client() as client:
         response = client.post(
-            url="http://47.103.138.130:8085/login",
+            url="http://47.103.138.130:8085/api/login",
             json={"username": "admin", "password": "BG$6l6e*!5hj"},
         )
-        api_token = response.json()["access_token"]
+        response.raise_for_status()
+        data = response.json()
+        if "access_token" not in data:
+            raise ValueError(f"登录响应缺少 access_token: {data}")
+        api_token = data["access_token"]
 
     return api_token
 
@@ -325,34 +329,70 @@ def optimize_packing_selection(
                 model += w[i] >= min_weights[i] * b[i]
                 model += w[i] <= max_weights[i] * b[i]
 
-            # ========== 阶段1 比例约束（仅当没有固定箱数产品时生效） ==========
-            # 全局找出单箱税金最高和最低的产品，在求解阶段就锁定它们的占比区间
+            # ========== 阶段1 比例约束（仅当没有固定箱数产品且所选品类数满足比例拆解时生效） ==========
+            # 在“实际被选中”的产品中动态锁定单箱税金最高和最低者的占比区间：
             # 税金最高 → 占比 10%-15%，税金最低 → 占比 60%-65%
-            # 好处：同样输入永远得到同样的产品角色分配，不受重量随机扰动影响
+            # 相比强制选中全局最高/最低税金产品，全库自动选品不会被未选中的超高税金产品卡死导致无解
             has_any_fixed = any(tb is not None and tb > 0 for tb in target_boxes_list)
-            if not has_any_fixed and n >= 2:
-                sorted_by_tax = sorted(range(n), key=lambda i: tax_per_box[i])
-                lowest_tax_idx = sorted_by_tax[0]
-                highest_tax_idx = sorted_by_tax[-1]
+            # 比例方案的结构性可行性检查：
+            # 两个比例角色(税金最高/最低)各自的占比下限 + 其余 k-2 个产品的 min_boxes，
+            # 若已经超过总箱数，说明比例约束本身不可能满足，直接跳过阶段1比例约束而不是让模型无解
+            _mb_sorted = sorted(min_boxes_list)
+            _ratio_need = (
+                max(int(B_target * min_box_ratio_range[0]), _mb_sorted[0])
+                + max(
+                    int(B_target * max_box_ratio_range[0]),
+                    _mb_sorted[1] if len(_mb_sorted) > 1 else 0,
+                )
+                + sum(_mb_sorted[2:k])
+            )
+            ratio_feasible = _ratio_need <= B_target
+            if not ratio_feasible:
+                print(
+                    f"⚠️ 阶段1比例约束已跳过：按比例至少需要 {_ratio_need} 箱 > 总箱数 {B_target}"
+                )
+            if (
+                not has_any_fixed
+                and n >= 2
+                and ratio_feasible
+                and (k >= 3 or (k == 2 and min_box_ratio_range[1] + max_box_ratio_range[1] >= 1.0))
+            ):
+                order = sorted(range(n), key=lambda i: tax_per_box[i])
+                is_lowest = lp.LpVariable.dicts("is_lowest", range(n), cat="Binary")
+                is_highest = lp.LpVariable.dicts("is_highest", range(n), cat="Binary")
+                cum_z = lp.LpVariable.dicts(
+                    "cum_z", range(n), lowBound=0, upBound=k, cat="Continuous"
+                )
                 # min_box_ratio_range → 税金最高产品占比（10%-15%）
                 min_low, min_high = min_box_ratio_range
                 # max_box_ratio_range → 税金最低产品占比（60%-65%）
                 max_low, max_high = max_box_ratio_range
-                model += (
-                    b[highest_tax_idx] <= int(B_target * min_high) * z[highest_tax_idx]
-                )
-                model += (
-                    b[highest_tax_idx] >= int(B_target * min_low) * z[highest_tax_idx]
-                )
-                model += (
-                    b[lowest_tax_idx] >= int(B_target * max_low) * z[lowest_tax_idx]
-                )
-                model += (
-                    b[lowest_tax_idx] <= int(B_target * max_high) * z[lowest_tax_idx]
-                )
-                # 强制选中全局税金最高和最低的产品，避免求解器绕过比例约束
-                model += z[highest_tax_idx] == 1
-                model += z[lowest_tax_idx] == 1
+                min_boxes_lo = int(B_target * min_low)
+                min_boxes_hi = int(B_target * min_high)
+                max_boxes_lo = int(B_target * max_low)
+                max_boxes_hi = int(B_target * max_high)
+
+                model += lp.lpSum([is_lowest[i] for i in range(n)]) == 1
+                model += lp.lpSum([is_highest[i] for i in range(n)]) == 1
+                for r, idx in enumerate(order):
+                    if r == 0:
+                        model += cum_z[r] == z[idx]
+                    else:
+                        model += cum_z[r] == cum_z[r - 1] + z[idx]
+                        model += cum_z[r - 1] <= k * (1 - is_lowest[idx])
+                    model += k - cum_z[r] <= k * (1 - is_highest[idx])
+                    model += is_lowest[idx] <= z[idx]
+                    model += is_highest[idx] <= z[idx]
+                    model += is_lowest[idx] + is_highest[idx] <= 1
+                    # min_boxes 是硬下限：若某产品的 min_boxes 高于比例区间，
+                    # 比例区间对该产品让位（否则 b>=min_boxes 与 b<=比例上限 直接冲突导致无解）
+                    _mb = min_boxes_list[idx]
+                    _hi_lo, _hi_hi = max(min_boxes_lo, _mb), max(min_boxes_hi, _mb)
+                    _lo_lo, _lo_hi = max(max_boxes_lo, _mb), max(max_boxes_hi, _mb)
+                    model += b[idx] >= _hi_lo - B_target * (1 - is_highest[idx])
+                    model += b[idx] <= _hi_hi + B_target * (1 - is_highest[idx])
+                    model += b[idx] >= _lo_lo - B_target * (1 - is_lowest[idx])
+                    model += b[idx] <= _lo_hi + B_target * (1 - is_lowest[idx])
 
             # 求解（threads=1 确保单线程确定性输出）
             model.solve(lp.PULP_CBC_CMD(timeLimit=60, msg=0, threads=1))
@@ -499,9 +539,15 @@ def optimize_packing_selection(
                     # 计算调整前的总箱数
                     old_total_boxes = sum(p["boxes"] for p in best["selected_products"])
 
-                    # 调整两端的箱数到目标比例（每次都用随机值，让比例有自然浮动）
-                    min_product["boxes"] = target_min_boxes
-                    max_product["boxes"] = target_max_boxes
+                    # 调整两端的箱数到目标比例（每次都用随机值，让比例有自然浮动），同时不低于各自 min_boxes
+                    min_product["boxes"] = max(
+                        target_min_boxes,
+                        min_boxes_list[min_product["_original_index"]],
+                    )
+                    max_product["boxes"] = max(
+                        target_max_boxes,
+                        min_boxes_list[max_product["_original_index"]],
+                    )
 
                     # 剩余箱数按单箱税金反比分配（税金越低拿越多）
                     other_products = [

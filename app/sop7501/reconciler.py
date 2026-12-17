@@ -1,9 +1,11 @@
 """7501 税单与报关行账单的 SOP 核对：按 Entry 处理 7501 多版本、账单四向拆解、审计说明和问询话术。
 
-由独立脚本 7501-sop-automation/sop_reconciler.py 移植，规则保持一致，另修正两处：
+由独立脚本 7501-sop-automation/sop_reconciler.py 移植，规则保持一致，另修改三处：
 - 对应的 7501 只有草稿时，账单最多标「待核」（原来金额一致就标 ✓）；
 - 一张账单含多个 Entry 时，金额全部识别在第一个 Entry 上，所有行统一标「待核」并提示人工拆分
-  （原来第一个 Entry 拿整张账单的金额比对、其余 Entry 金额为 0，都会误报 ❌）。
+  （原来第一个 Entry 拿整张账单的金额比对、其余 Entry 金额为 0，都会误报 ❌）；
+- 超行费不再单独标「待核」：T-Link 按商业发票行数收（"additional invoice line above 5 @ USD 3.00/Invoice Line"），
+  同一 HTS 的发票行在 7501 上会合并，7501 行数看不出发票行数。税费一致时标 ✓，差异说明里保留超行费提示。
 """
 
 from __future__ import annotations
@@ -369,18 +371,16 @@ def reconcile_all(
                     f"税费总额 {inv.customs_duty_and_fees:.2f}/{tr.total:.2f}/{gov_diff:+.2f}；"
                     "原因/版本待核，不覆盖且不按高额入账，请向报关行索要ACE当前版本/PSC/结算状态/实付凭证。"
                 )
-            elif extra_mismatch:
-                check_result = "待核"
-                reason = f"税额一致(${inv.customs_duty_and_fees:,.2f})，但超行费加收{inv.extra_lines_billed}行，7501仅见{tr.line_count}行"
             else:
                 check_result = "✓"
                 reason = ""
 
             if extra_mismatch:
+                # 只作提示，不影响核对结果（T-Link 按商业发票行数收超行费，7501 会合并同 HTS 的行）
                 extra_fee = inv.extra_lines_billed * 3
                 diff_parts.append(
-                    f"[超行费待核] 账单计费{5 + inv.extra_lines_billed}行、加收{inv.extra_lines_billed}×$3=${extra_fee}；"
-                    f"当前7501第31格共{tr.line_count}行（超5行数={tr.extra_lines_over_5}），待核实续页与行数口径。"
+                    f"[超行费提示] 账单按商业发票 {5 + inv.extra_lines_billed} 行计费、加收 {inv.extra_lines_billed}×$3=${extra_fee}；"
+                    f"7501 第31格 {tr.line_count} 行（同 HTS 的发票行会合并），属报关服务费，不影响税费核对。"
                 )
 
         if inv.exam_handling > 0 and check_result != "✓":

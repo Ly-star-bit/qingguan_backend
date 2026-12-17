@@ -78,6 +78,9 @@ def overview(request: Request):
         **service.lock_status(),
         "lastRun": _run_public(last) if last else None,
         "mailOkAt": service.iso(state.get("mailOkAt")),
+        # 邮箱连续抓取失败的开始时间和最近错误（已发报警邮件）
+        "mailFailingSince": service.iso(state.get("mailFailingSince")),
+        "mailLastError": state.get("mailLastError"),
         "rebuiltAt": service.iso(state.get("rebuiltAt")),
         "conflictEntries": state.get("conflictEntries") or [],
         "kpis": state.get("kpis"),
@@ -207,7 +210,10 @@ def upload(request: Request, files: List[UploadFile] = File(...)):
         fid, created = service.store_pdf(data, name, "upload", uploaded_by=user)
         stored = True
         doc = db[FILES].find_one({"_id": fid})
-        if doc.get("parserVersion", 0) < service.PARSER_VERSION:
+        # 新文件、旧版本识别结果，或之前识别失败 / 文件丢失的：重新识别（重新上传就是手动重试）
+        if doc.get("parserVersion", 0) < service.PARSER_VERSION or doc.get("kind") == "error" or doc.get("fileMissing"):
+            db[FILES].update_one({"_id": fid}, {"$set": {"parseAttempts": 0}})
+            doc["parseAttempts"] = 0
             summary = service.parse_stored_file(doc)
         else:
             summary = service.file_summary(doc)

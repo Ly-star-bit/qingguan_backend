@@ -8,7 +8,9 @@
   BA00068612/A 贷项、BA00068612/B 重开……）+ 同一 Entry 的单据作为一组，每张单据单列一行（贷项为负数），
   政府税费按组求净额后只与 7501 比一次，组内各行显示同一核对结果；
   组里没有原账单（早于抓取范围）时标「待核」；最后一张是贷项、还没重开时标「待核」；
-  整组都没有政府税费（只有查验费等服务费）时不涉及税单核对，标 ✓（2026-12-16 与使用方确认）。
+  整组都没有政府税费（只有查验费等服务费）时不涉及税单核对，标 ✓（2026-12-16 与使用方确认）；
+- 重复账单排查（SOP 第 3 步）：同一单号收到多份明细不同的单据时不相加，以开票日期较新的一份计算并标「待核」；
+  同一 Entry 有多组不同申报号的账单都收了政府税费时，可能重复收费，原为 ✓ 的标「待核」。
 """
 
 from __future__ import annotations
@@ -76,10 +78,11 @@ class BillRegisterRow:
     file_id: str = ""
     base_no: str = ""  # 申报号（同组单据相同）
     doc_type: str = "invoice"  # invoice / credit / debit
-    doc_role: str = "原账单"  # 原账单 / 贷项 / 借项 / 补开
+    doc_role: str = "原账单"  # 原账单 / 贷项 / 借项 / 补开 / 同号旧份（同一单号明细不同的较早一份，不计入净额）
     chain_seq: int = 0  # 在组内的顺序（原账单、/A、/B…）
     chain_size: int = 1  # 组内单据数
     chain_net_gov: float = 0.0  # 组内政府税费净额（与 7501 比对的金额）
+    chain_net_service: float = 0.0  # 组内服务费净额
     is_chain_head: bool = True  # 组内最后一张（问询话术只放在这一行）
 
 
@@ -468,16 +471,24 @@ def reconcile_all(
     for inv in unique_invoices:
         chains[(inv.base_no or inv.invoice_no, inv.entry_number)].append(inv)
 
-    for (base_no, _), docs in chains.items():
+    results: List[Dict] = []
+    for (base_no, entry_no), docs in chains.items():
         docs.sort(key=lambda d: (_suffix_rank(d.suffix), d.invoice_date or datetime.min, d.doc_type != "credit"))
-        single = len(docs) == 1 and not docs[0].suffix and docs[0].doc_type == "invoice"
-        net = docs[0] if single else _net_invoice(docs, base_no)
+        # 同一单号（含后缀）收到多份明细不同的单据（查重时明细不同就不算重复）：不相加，以排在最后
+        # （开票日期较新）的一份计算，其余单列并标注，整组待核
+        latest: Dict[Tuple[str, str], ParsedInvoice] = {}
+        for d in docs:
+            latest[(d.invoice_no, d.doc_type)] = d
+        effective = [d for d in docs if latest[(d.invoice_no, d.doc_type)] is d]
+        superseded = [d for d in docs if latest[(d.invoice_no, d.doc_type)] is not d]
+        single = len(effective) == 1 and not effective[0].suffix and effective[0].doc_type == "invoice"
+        net = effective[0] if single else _net_invoice(effective, base_no)
         matched_taxes = tax_by_entry.get(net.entry_number, []) if net.entry_number else []
-        has_gov = any(d.has_gov_block for d in docs)
-        has_original = any(not d.suffix and d.doc_type == "invoice" for d in docs)
+        has_gov = any(d.has_gov_block for d in effective)
+        has_original = any(not d.suffix and d.doc_type == "invoice" for d in effective)
         chain_parts: List[str] = []
         if not single:
-            chain_parts.append(_chain_summary(docs, base_no, net))
+            chain_parts.append(_chain_summary(effective, base_no, net))
 
         if not has_gov:
             check_result, reason = "✓", ""
@@ -490,20 +501,60 @@ def reconcile_all(
             check_result = "待核"
             reason = f"申报号 {base_no} 的原账单未抓到，无法计算净政府税费"
             chain_parts.append(
-                f"[原账单未抓到] 只收到 {'、'.join(d.invoice_no for d in docs)}，未收到原账单 {base_no}（可能早于抓取范围），"
+                f"[原账单未抓到] 只收到 {'、'.join(d.invoice_no for d in effective)}，未收到原账单 {base_no}（可能早于抓取范围），"
                 "无法计算本申报号的净政府税费；上传原账单 PDF 后会自动重新核对（不提前入账/不标已付款）。"
             )
-        elif docs[-1].doc_type == "credit":
+        elif effective[-1].doc_type == "credit":
             check_result = "待核"
-            reason = f"申报号 {base_no} 已被 {docs[-1].invoice_no} 冲销，尚未收到重开账单"
+            reason = f"申报号 {base_no} 已被 {effective[-1].invoice_no} 冲销，尚未收到重开账单"
             chain_parts.append(
-                f"[冲销待重开] 最后一张是贷项单 {docs[-1].invoice_no}，冲销后净政府税费 ${net.customs_duty_and_fees:,.2f}，"
+                f"[冲销待重开] 最后一张是贷项单 {effective[-1].invoice_no}，冲销后净政府税费 ${net.customs_duty_and_fees:,.2f}，"
                 "等收到重开账单后再与 7501 核对（不提前入账/不标已付款）。"
             )
         else:
             check_result, reason, cmp_parts = _compare_with_7501(net, matched_taxes)
             chain_parts.extend(cmp_parts)
 
+        if superseded:
+            for no in dict.fromkeys(d.invoice_no for d in superseded):
+                copies = [d for d in docs if d.invoice_no == no]
+                amounts = " / ".join(f"${d.customs_duty_and_fees:,.2f}" for d in copies)
+                chain_parts.append(
+                    f"[同号单据明细不同] {no} 收到 {len(copies)} 份明细不同的单据（政府税费 {amounts}），不重复相加，"
+                    "暂以开票日期较新的一份计算；请向报关行确认以哪份为准（不重复付款）。"
+                )
+            if check_result == "✓":
+                check_result, reason = "待核", "同一单号收到多份明细不同的单据"
+        results.append({
+            "base_no": base_no, "entry": entry_no, "docs": docs, "superseded": superseded, "net": net,
+            "has_gov": has_gov, "result": check_result, "reason": reason, "parts": chain_parts,
+        })
+
+    # SOP 第 3 步「重复账单排查」：同一 Entry 有多组（不同申报号）账单都收了政府税费，可能重复收费；
+    # 原来 ✓ 的改为待核（❌ 保持），注明另一组的申报号和金额
+    by_entry: Dict[str, List[Dict]] = defaultdict(list)
+    for r in results:
+        if r["entry"] and r["has_gov"] and abs(r["net"].customs_duty_and_fees) >= 0.01:
+            by_entry[r["entry"]].append(r)
+    for entry_no, group in by_entry.items():
+        if len(group) < 2:
+            continue
+        desc = " / ".join(f"{r['base_no']} ${r['net'].customs_duty_and_fees:,.2f}" for r in group)
+        for r in group:
+            r["parts"].append(
+                f"[同Entry多张账单] {entry_no} 有 {len(group)} 组不同申报号的账单都收了政府税费（{desc}），"
+                "可能重复收费；核实前不重复付款，请向报关行确认。"
+            )
+            if r["result"] == "✓":
+                r["result"], r["reason"] = "待核", f"{entry_no} 有 {len(group)} 组账单都收了政府税费（{desc}）"
+
+    for r in results:
+        base_no, docs, net, check_result, reason, chain_parts = (
+            r["base_no"], r["docs"], r["net"], r["result"], r["reason"], r["parts"]
+        )
+        net_service = round(
+            net.customs_clearance + net.exam_handling + net.lacey_act + net.tsca_fee + net.fda_fee + net.other_service_fees, 2
+        )
         inquiry_draft = _build_inquiry_draft(net, reason) if check_result != "✓" else None
         for seq, inv in enumerate(docs):
             row_parts: List[str] = []
@@ -542,10 +593,11 @@ def reconcile_all(
                     file_id=inv.sha256,
                     base_no=base_no,
                     doc_type=inv.doc_type,
-                    doc_role=_doc_role(inv),
+                    doc_role="同号旧份" if any(inv is d for d in r["superseded"]) else _doc_role(inv),
                     chain_seq=seq,
                     chain_size=len(docs),
                     chain_net_gov=net.customs_duty_and_fees,
+                    chain_net_service=net_service,
                     is_chain_head=is_head,
                 )
             )

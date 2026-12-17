@@ -16,6 +16,7 @@ PDF 文件存在 qingguan_backend/file/sop7501/<SHA-256>.pdf（与启动目录�
 from __future__ import annotations
 
 import hashlib
+import imaplib
 import os
 import threading
 import time
@@ -33,7 +34,7 @@ from pymongo.errors import DuplicateKeyError
 from app.db_mongo import db
 from app.sop7501 import mailbox
 from app.sop7501.pdf_parser import Parsed7501, ParsedInvoice, extract_mbl_from_filename, parse_pdf_file
-from app.sop7501.reconciler import BillRegisterRow, TaxRegisterRow, reconcile_all
+from app.sop7501.reconciler import AuditEvent, BillRegisterRow, TaxRegisterRow, reconcile_all
 
 FILES = "sop7501_files"
 EMAILS = "sop7501_emails"
@@ -54,8 +55,10 @@ INTERVAL_MINUTES = max(5, int(os.getenv("SOP7501_INTERVAL_MINUTES") or 30))
 # 第一次运行往回抓多少天的邮件；之后从上次成功抓取的日期往前 OVERLAP_DAYS 天开始搜（按 Message-ID 去重）
 BACKFILL_DAYS = max(1, int(os.getenv("SOP7501_BACKFILL_DAYS") or 30))
 OVERLAP_DAYS = 3
-MAX_PDF_ATTEMPTS = 3  # 附件内容不是 PDF（下载出错）时最多尝试几次
-LOCK_TTL = timedelta(minutes=20)
+MAX_PDF_ATTEMPTS = 3  # 附件内容不是 PDF（下载出错）或邮件读取出错时最多尝试几次
+MAX_PARSE_ATTEMPTS = 3  # PDF 识别出错时最多尝试几次，之后记为识别失败（重新上传同一文件会再识别）
+# 运行中每读一批邮件头、每封邮件、每个文件都会续期；进程被强行结束时，最多这么久之后锁自动失效
+LOCK_TTL = timedelta(minutes=10)
 MAX_LOGGED = 300  # 运行记录里每类明细最多保存多少条
 SCHEDULER_DISABLED = (os.getenv("SOP7501_SCHEDULER") or "").strip().lower() in ("0", "false", "off", "no")
 
@@ -240,9 +243,15 @@ def parse_stored_file(doc: Dict[str, Any]) -> Dict[str, Any]:
     received = first.get("receivedAt")
     mbl = first.get("mbl") or extract_mbl_from_filename(doc.get("name") or "")
     summary: Dict[str, Any] = {"fileId": fid, "name": doc.get("name")}
+    if not path.is_file():
+        # 文件不在（换了部署目录、被杀毒软件锁住等）：不改原识别结果和版本号，下次运行再试；
+        # 重新上传同一个 PDF 会把文件补回来
+        msg = f"PDF 文件不存在：{path}"
+        logger.warning(f"7501 核对：{msg}（{doc.get('name')}），保留原识别结果，下次运行再试")
+        db[FILES].update_one({"_id": fid}, {"$set": {"parseError": msg, "fileMissing": True}})
+        summary.update(kind="error", error=f"{msg}（保留原识别结果，下次运行再试；可重新上传该 PDF）")
+        return summary
     try:
-        if not path.is_file():
-            raise FileNotFoundError("PDF 文件不存在")
         recs, invs, kind = parse_pdf_file(str(path), override_received_date=received, override_mbl=mbl or None)
         # 识别时用的是 <SHA-256>.pdf，换回页面显示的文件名（核对说明、附件名都用它）
         for r in [*recs, *invs]:
@@ -253,16 +262,26 @@ def parse_stored_file(doc: Dict[str, Any]) -> Dict[str, Any]:
             "records": [asdict(r) for r in recs],
             "invoices": [asdict(i) for i in invs],
             "parseError": None,
+            "parseAttempts": 0,
+            "fileMissing": False,
+            "parserVersion": PARSER_VERSION,
+            "parsedAt": _now(),
         }
         summary.update(kind=kind)
         items = _items(update["records"], update["invoices"])
         if items:
             summary["items"] = items
     except Exception as e:  # noqa: BLE001
-        logger.warning(f"7501 核对：识别 PDF 失败 {doc.get('name')}: {e}")
-        update = {"kind": "error", "records": [], "invoices": [], "parseError": str(e)[:500]}
-        summary.update(kind="error", error=str(e)[:500])
-    update.update(parserVersion=PARSER_VERSION, parsedAt=_now())
+        attempts = int(doc.get("parseAttempts") or 0) + 1
+        logger.warning(f"7501 核对：识别 PDF 失败（第 {attempts} 次）{doc.get('name')}: {e}")
+        update = {"parseError": str(e)[:500], "parseAttempts": attempts, "fileMissing": False}
+        if attempts >= MAX_PARSE_ATTEMPTS:
+            # 连续多次失败（PDF 本身有问题）：记为识别失败，不再自动重试
+            update.update(kind="error", records=[], invoices=[], parserVersion=PARSER_VERSION, parsedAt=_now())
+            summary.update(kind="error", error=f"{str(e)[:400]}（已尝试 {attempts} 次，不再自动重试；可重新上传）")
+        else:
+            # 未到次数：不改原识别结果和版本号，下次运行再试
+            summary.update(kind="error", error=f"{str(e)[:400]}（第 {attempts} 次，下次运行再试）")
     db[FILES].update_one({"_id": fid}, {"$set": update})
     return summary
 
@@ -284,12 +303,78 @@ def _parse_pending(token: Optional[str]) -> Dict[str, Any]:
 # ---------------------------------------------------------------- 邮件
 
 
+def _mark_retry(h: mailbox.MailHeader, kind: str, uidvalidity: Optional[str], run_id: str,
+                final_status: str, reason: str, file_ids: Optional[List[str]] = None) -> int:
+    """邮件处理出错：记为待重试（下次运行按 UID 再读），连续 MAX_PDF_ATTEMPTS 次后记为 final_status 不再重试。"""
+    prev = db[EMAILS].find_one({"_id": h.key}, {"attempts": 1, "files": 1}) or {}
+    attempts = int(prev.get("attempts") or 0) + 1
+    db[EMAILS].update_one(
+        {"_id": h.key},
+        {"$set": {
+            "kind": kind, "subject": h.subject, "from": h.from_addr, "receivedAt": h.received_at,
+            "uid": h.uid.decode(), "uidValidity": uidvalidity, "runId": run_id, "processedAt": _now(),
+            "status": "retry" if attempts < MAX_PDF_ATTEMPTS else final_status, "attempts": attempts, "error": reason,
+            "files": list(dict.fromkeys([*(prev.get("files") or []), *(file_ids or [])])),
+        }},
+        upsert=True,
+    )
+    return attempts
+
+
+def _process_email(mb: "mailbox.Mailbox", h: mailbox.MailHeader, kind: str, run_id: str, stats: Dict[str, Any]) -> None:
+    """下载一封合格邮件，保存其中的 PDF 附件，并记为已处理。"""
+    msg = mb.fetch_message(h.uid)
+    if msg is None:
+        # 读邮件头之后被删除或移走了，不记为已处理
+        stats["gone"] += 1
+        return
+    body = mailbox.extract_email_body(msg)
+    files, bad = [], []
+    for att in mailbox.pdf_attachments(msg):
+        if not mailbox.looks_like_pdf(att.payload):
+            bad.append(att.original_name)
+            continue
+        mbl = mailbox.extract_mbl_for_sop(h.subject, body, att.original_name)
+        name = (
+            mailbox.build_sop_attachment_name(mbl, att.original_name)
+            if kind == "7501" else mailbox.safe_filename(att.original_name)
+        )
+        ref = {
+            "key": h.key, "kind": kind, "subject": h.subject, "from": h.from_addr,
+            "receivedAt": h.received_at, "mbl": mbl, "originalName": att.original_name,
+        }
+        fid, created = store_pdf(att.payload, name, "email", email_ref=ref)
+        files.append({"fileId": fid, "name": name, "new": created})
+        stats["savedFiles"] += 1
+        stats["newFiles"] += int(created)
+    if bad:
+        # 附件内容不是 PDF（多为下载出错）：之后的运行再试，最多 MAX_PDF_ATTEMPTS 次
+        attempts = _mark_retry(h, kind, mb.uidvalidity, run_id, "bad_pdf", "附件内容不是 PDF", [f["fileId"] for f in files])
+        stats["badPdf"].append({"subject": h.subject, "files": bad, "attempts": attempts})
+    else:
+        db[EMAILS].update_one(
+            {"_id": h.key},
+            {"$set": {
+                "kind": kind, "subject": h.subject, "from": h.from_addr, "receivedAt": h.received_at,
+                "uid": h.uid.decode(), "uidValidity": mb.uidvalidity, "runId": run_id, "processedAt": _now(),
+                "status": "saved" if files else "no_pdf", "files": [f["fileId"] for f in files], "error": None,
+            }},
+            upsert=True,
+        )
+    if len(stats["emails"]) < MAX_LOGGED:
+        stats["emails"].append({
+            "subject": h.subject, "from": h.from_addr, "receivedAt": _local_time(h.received_at),
+            "kind": kind, "files": files, "badFiles": bad,
+        })
+
+
 def _fetch_mail(cfg: mailbox.MailConfig, run_id: str, token: str) -> Dict[str, Any]:
     started = _now()
     state = db[STATE].find_one({"_id": "state"}) or {}
     stats: Dict[str, Any] = {
         "mode": "", "since": None, "afterUid": None, "scanned": 0, "matched": 0,
-        "savedFiles": 0, "newFiles": 0, "badPdf": [], "rejected": [], "rejectedOther": 0, "gone": 0, "emails": [],
+        "savedFiles": 0, "newFiles": 0, "badPdf": [], "failedEmails": [], "rejected": [], "rejectedOther": 0,
+        "gone": 0, "emails": [],
     }
     with mailbox.Mailbox(cfg) as mb:
         # 同一个收件箱（UIDVALIDITY 不变）只读上次之后的新邮件；第一次或收件箱重建后按日期往回搜。
@@ -357,50 +442,21 @@ def _fetch_mail(cfg: mailbox.MailConfig, run_id: str, token: str) -> Dict[str, A
         # 先处理较早的邮件，同一 PDF 的「收到日期」取最早那封
         matched.sort(key=lambda m: m[0].received_at or datetime.max)
         for h, kind in matched:
-            msg = mb.fetch_message(h.uid)
-            if msg is None:
-                # 读邮件头之后被删除或移走了，不记为已处理
-                stats["gone"] += 1
-                continue
-            body = mailbox.extract_email_body(msg)
-            files, bad = [], []
-            for att in mailbox.pdf_attachments(msg):
-                if not mailbox.looks_like_pdf(att.payload):
-                    bad.append(att.original_name)
-                    continue
-                mbl = mailbox.extract_mbl_for_sop(h.subject, body, att.original_name)
-                name = (
-                    mailbox.build_sop_attachment_name(mbl, att.original_name)
-                    if kind == "7501" else mailbox.safe_filename(att.original_name)
-                )
-                ref = {
-                    "key": h.key, "kind": kind, "subject": h.subject, "from": h.from_addr,
-                    "receivedAt": h.received_at, "mbl": mbl, "originalName": att.original_name,
-                }
-                fid, created = store_pdf(att.payload, name, "email", email_ref=ref)
-                files.append({"fileId": fid, "name": name, "new": created})
-                stats["savedFiles"] += 1
-                stats["newFiles"] += int(created)
-            doc = {
-                "kind": kind, "subject": h.subject, "from": h.from_addr, "receivedAt": h.received_at,
-                "uid": h.uid.decode(), "uidValidity": mb.uidvalidity, "runId": run_id, "processedAt": _now(),
-            }
-            if bad:
-                # 附件内容不是 PDF（多为下载出错）：之后的运行再试，最多 MAX_PDF_ATTEMPTS 次
-                prev = db[EMAILS].find_one({"_id": h.key}, {"attempts": 1, "files": 1}) or {}
-                attempts = int(prev.get("attempts") or 0) + 1
-                doc.update(status="retry" if attempts < MAX_PDF_ATTEMPTS else "bad_pdf", attempts=attempts)
-                stats["badPdf"].append({"subject": h.subject, "files": bad, "attempts": attempts})
-                file_ids = list(dict.fromkeys([*(prev.get("files") or []), *(f["fileId"] for f in files)]))
-            else:
-                doc["status"] = "saved" if files else "no_pdf"
-                file_ids = [f["fileId"] for f in files]
-            db[EMAILS].update_one({"_id": h.key}, {"$set": {**doc, "files": file_ids}}, upsert=True)
-            if len(stats["emails"]) < MAX_LOGGED:
-                stats["emails"].append({
-                    "subject": h.subject, "from": h.from_addr, "receivedAt": _local_time(h.received_at),
-                    "kind": kind, "files": files, "badFiles": bad,
-                })
+            try:
+                _process_email(mb, h, kind, run_id, stats)
+            except (imaplib.IMAP4.abort, OSError):
+                # 与邮箱的连接断了：本次抓取失败，下次运行从上次的位置重新读
+                raise
+            except Exception as e:  # noqa: BLE001
+                # 只是这一封读取或处理出错（如邮箱对这封返回 NO/BAD）：记下待重试，继续处理后面的邮件，
+                # 不让一封坏邮件卡住之后所有邮件
+                logger.warning(f"7501 核对：处理邮件出错 {h.subject}: {traceback.format_exc()}")
+                attempts = _mark_retry(h, kind, mb.uidvalidity, run_id, "fetch_failed", f"读取或处理出错：{e}"[:500])
+                if len(stats["failedEmails"]) < MAX_LOGGED:
+                    stats["failedEmails"].append({
+                        "subject": h.subject, "receivedAt": _local_time(h.received_at),
+                        "error": str(e)[:300], "attempts": attempts,
+                    })
             _touch_lock(token)
     db[STATE].update_one(
         {"_id": "state"},
@@ -480,6 +536,7 @@ def _bill_doc(br: BillRegisterRow, inv_dates: Dict[Tuple[str, str], Optional[dat
         "chainSeq": br.chain_seq,
         "chainSize": br.chain_size,
         "chainNetGov": br.chain_net_gov,
+        "chainNetService": br.chain_net_service,
         "isChainHead": br.is_chain_head,
     }
 
@@ -507,26 +564,27 @@ def _kpis(tax_docs: List[Dict[str, Any]], bill_docs: List[Dict[str, Any]], repor
     entries: Dict[str, Dict[str, Any]] = {}
     for t in tax_docs:
         entries.setdefault(t["entryNumber"], t)
-    confirmed = [t for t in entries.values() if not t["hasVersionConflict"] and not t["isDraft"]]
-    # 账单按组（同一申报号 + Entry）计数；金额按行相加，贷项为负，即组的净额，不重复计入原金额
+    # 「已确认」：无多版本冲突、不是草稿，且 A/G 核号通过（Verification = OK）
+    confirmed = [
+        t for t in entries.values() if not t["hasVersionConflict"] and not t["isDraft"] and t["verification"] == "OK"
+    ]
+    # 账单按组（同一申报号 + Entry）计数；金额取每组的净额（贷项为负、同号旧份不计），不重复计入原金额
     chains: Dict[str, List[Dict[str, Any]]] = {}
     for b in bill_docs:
         chains.setdefault(b["chainKey"], []).append(b)
     groups = {r: [c for c in chains.values() if c[0]["checkResult"] == r] for r in ("✓", "待核", "❌")}
-    ok = [b for c in groups["✓"] for b in c]
-    pending = [b for c in groups["待核"] for b in c]
-    err = [b for c in groups["❌"] for b in c]
-    svc = sum(
-        b["customsClearance"] + (b["examHandling"] or 0) + (b["laceyAct"] or 0) + (b["tscaFee"] or 0)
-        + (b["fdaFee"] or 0) + b["otherServiceFees"]
-        for b in bill_docs
-    )
+
+    def gov(cs: List[List[Dict[str, Any]]]) -> float:
+        return round(sum(c[0]["chainNetGov"] for c in cs), 2)
     return {
         "taxRows": len(tax_docs),
         "entries": len(entries),
         "confirmedEntries": len(confirmed),
         "conflictEntries": sum(1 for t in entries.values() if t["hasVersionConflict"]),
         "draftEntries": sum(1 for t in entries.values() if t["isDraft"] and not t["hasVersionConflict"]),
+        "unverifiedEntries": sum(
+            1 for t in entries.values() if not t["hasVersionConflict"] and not t["isDraft"] and t["verification"] != "OK"
+        ),
         "taxPending": sum(1 for t in tax_docs if t["verification"] != "OK"),
         "confirmedTotal": round(sum(t["total"] for t in confirmed), 2),
         "confirmedDuty": round(sum(t["duty"] for t in confirmed), 2),
@@ -536,9 +594,11 @@ def _kpis(tax_docs: List[Dict[str, Any]], bill_docs: List[Dict[str, Any]], repor
         "billOk": len(groups["✓"]),
         "billPending": len(groups["待核"]),
         "billError": len(groups["❌"]),
-        "govOk": round(sum(b["customsDutyAndFees"] for b in ok), 2),
-        "govHold": round(sum(b["customsDutyAndFees"] for b in pending + err), 2),
-        "serviceFees": round(svc, 2),
+        "govOk": gov(groups["✓"]),
+        "govHold": gov(groups["待核"] + groups["❌"]),
+        "govPending": gov(groups["待核"]),
+        "govError": gov(groups["❌"]),
+        "serviceFees": round(sum(c[0]["chainNetService"] for c in chains.values()), 2),
         "mergedDuplicate7501": report.skipped_duplicate_7501,
         "skippedDuplicateInvoices": report.skipped_duplicate_invoices,
         "files": files,
@@ -550,15 +610,27 @@ def rebuild() -> Dict[str, Any]:
     ensure_indexes()
     docs = list(db[FILES].find(
         {"parserVersion": PARSER_VERSION},
-        {"records": 1, "invoices": 1, "kind": 1, "name": 1, "createdAt": 1},
+        {"records": 1, "invoices": 1, "kind": 1, "name": 1, "createdAt": 1, "source": 1, "emails.kind": 1},
     ).sort("createdAt", ASCENDING))
-    recs = [Parsed7501(**_filter_fields(Parsed7501, d)) for doc in docs for d in doc.get("records") or []]
+    # SOP 第 1 步：税单只认 chb.sea 发的 TLL Entry Document 邮件（或手动上传的）；
+    # 附在账单等其他邮件里的 7501 不登记
+    tax_docs_ok = [
+        doc for doc in docs
+        if doc.get("records") and (doc.get("source") == "upload" or any(e.get("kind") == "7501" for e in doc.get("emails") or []))
+    ]
+    ok_ids = {doc["_id"] for doc in tax_docs_ok}
+    ignored_7501 = [doc["name"] for doc in docs if doc.get("records") and doc["_id"] not in ok_ids]
+    recs = [Parsed7501(**_filter_fields(Parsed7501, d)) for doc in tax_docs_ok for d in doc.get("records") or []]
     invs = [ParsedInvoice(**_filter_fields(ParsedInvoice, d)) for doc in docs for d in doc.get("invoices") or []]
     skipped = [doc["name"] for doc in docs if doc.get("kind") in ("unknown", "error")]
     created = {doc["_id"]: doc.get("createdAt") for doc in docs}
     inv_dates = {(i.sha256, i.invoice_no): i.invoice_date for i in invs}
 
     report = reconcile_all(recs, invs, skipped_other_pdfs=skipped)
+    report.audit_events.extend(
+        AuditEvent("7501来源不符", name, "未登记", "附在账单等邮件里的 7501；SOP 只认 chb.sea 发的 TLL Entry Document 邮件或手动上传")
+        for name in ignored_7501
+    )
 
     tax_docs = [_tax_doc(tr, created) for tr in report.tax_rows]
     tax_keys = _unique_keys([f"{t['fileId']}:{t['entryNumber']}" for t in tax_docs])
@@ -598,9 +670,51 @@ def rebuild() -> Dict[str, Any]:
 # ---------------------------------------------------------------- 运行
 
 
+# SOP 第 1 步「邮箱打不开就报告」：抓取失败时以 ALERT 级别记日志，由系统已有的报警邮件发出
+# （main_mongo.py 里 ALERT 日志会发邮件给运维邮箱）；持续失败时每 24 小时提醒一次，恢复时再通知一次
+ALERT_REPEAT = timedelta(hours=24)
+try:
+    logger.level("ALERT", no=35, color="<red>")
+except TypeError:
+    pass  # 已由 main_mongo.py 定义
+
+
+def _note_mail_result(error: Optional[str]) -> None:
+    state = db[STATE].find_one({"_id": "state"}, {"mailFailingSince": 1, "mailAlertedAt": 1}) or {}
+    now = _now()
+    if error:
+        since = _aware(state.get("mailFailingSince")) or now
+        last = _aware(state.get("mailAlertedAt"))
+        update: Dict[str, Any] = {"mailFailingSince": since, "mailLastError": error[:500]}
+        if last is None or now - last >= ALERT_REPEAT:
+            logger.log(
+                "ALERT",
+                f"7501 税单核对：customs 邮箱抓取失败（自 {since.astimezone():%Y-%m-%d %H:%M} 起），错误：{error}。"
+                "按 SOP 不换邮箱、不猜数据，请检查邮箱授权码（SOP7501_IMAP_PASS）或网络。",
+            )
+            update["mailAlertedAt"] = now
+        db[STATE].update_one({"_id": "state"}, {"$set": update}, upsert=True)
+    elif state.get("mailFailingSince"):
+        logger.log("ALERT", "7501 税单核对：customs 邮箱已恢复正常抓取")
+        db[STATE].update_one(
+            {"_id": "state"}, {"$unset": {"mailFailingSince": "", "mailAlertedAt": "", "mailLastError": ""}}
+        )
+
+
+# 本进程正在进行的运行（后端关闭时据此标记中断并释放锁）
+_current: Dict[str, Optional[str]] = {"token": None, "run_id": None}
+INTERRUPTED_MSG = "运行中断（后端重启或进程退出），未完成的部分会在下一次运行中继续"
+
+
 def _execute(token: str, trigger: str, user: Optional[str], fetch_email: bool) -> str:
     run_id = uuid.uuid4().hex
     db[RUNS].insert_one({"_id": run_id, "trigger": trigger, "user": user, "status": "running", "startedAt": _now()})
+    _current["run_id"] = run_id
+    # 持有运行锁时不可能有别的运行在进行：之前进程被强行结束留下的「运行中」记录改为已中断
+    db[RUNS].update_many(
+        {"status": "running", "_id": {"$ne": run_id}},
+        {"$set": {"status": "interrupted", "error": INTERRUPTED_MSG, "finishedAt": _now()}},
+    )
     result: Dict[str, Any] = {}
     errors: List[str] = []
     seconds: Dict[str, float] = {}
@@ -612,11 +726,17 @@ def _execute(token: str, trigger: str, user: Optional[str], fetch_email: bool) -
         else:
             try:
                 result["mail"] = _fetch_mail(cfg, run_id, token)
+                mail_error = None
             except Exception as e:  # noqa: BLE001
                 # SOP：邮箱打不开就报告，不换邮箱、不猜数据；已有文件照常识别和核对
                 logger.error(f"7501 核对：抓取邮件失败 {traceback.format_exc()}")
                 errors.append(f"抓取邮件失败：{e}")
                 result["mail"] = {"error": str(e)[:500]}
+                mail_error = str(e)
+            try:
+                _note_mail_result(mail_error)
+            except Exception:  # noqa: BLE001
+                logger.error(f"7501 核对：记录邮箱状态失败 {traceback.format_exc()}")
         seconds["mail"] = round(time.monotonic() - t0, 1)
     try:
         t1 = time.monotonic()
@@ -638,6 +758,7 @@ def _execute(token: str, trigger: str, user: Optional[str], fetch_email: bool) -
 
 
 def _run_locked(token: str, trigger: str, user: Optional[str], fetch_email: bool) -> None:
+    _current["token"] = token
     try:
         _execute(token, trigger, user, fetch_email)
         # 运行期间有人上传了 PDF：再识别、核对一次（不再抓邮件）
@@ -647,6 +768,8 @@ def _run_locked(token: str, trigger: str, user: Optional[str], fetch_email: bool
         logger.error(f"7501 核对运行出错 {traceback.format_exc()}")
     finally:
         _release_lock(token)
+        if _current["token"] == token:
+            _current.update(token=None, run_id=None)
 
 
 def run_now(trigger: str, user: Optional[str] = None, fetch_email: bool = True) -> bool:
@@ -727,7 +850,21 @@ def start_scheduler() -> None:
 
 
 def stop_scheduler() -> None:
+    """后端关闭时调用：停止定时线程；正在进行的运行标记为已中断并释放锁，重启后不用等锁过期。"""
     _stop.set()
+    token, run_id = _current["token"], _current["run_id"]
+    if not token:
+        return
+    try:
+        if run_id:
+            db[RUNS].update_one(
+                {"_id": run_id, "status": "running"},
+                {"$set": {"status": "interrupted", "error": INTERRUPTED_MSG, "finishedAt": _now()}},
+            )
+        _release_lock(token)
+        logger.info("7501 核对：后端关闭，已中断正在进行的运行并释放运行锁")
+    except Exception:  # noqa: BLE001
+        logger.error(f"7501 核对：关闭时释放运行锁失败 {traceback.format_exc()}")
 
 
 def next_run_at() -> Optional[str]:

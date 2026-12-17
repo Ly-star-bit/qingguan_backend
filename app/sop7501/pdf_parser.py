@@ -606,7 +606,7 @@ def parse_invoice_pdf(doc: fitz.Document, file_path: str, sha256: str) -> List[P
 
     # 贷项单里 Customs Duty and Fees 带括号（负数），下面的 Duty、MPF 等明细不带括号，按负数记
     if is_credit and customs_duty_and_fees < 0:
-        duty, tax, mpf, hmf, cotton_fee = (-abs(v) for v in (duty, tax, mpf, hmf, cotton_fee))
+        duty, tax, mpf, hmf, cotton_fee = (-abs(v) if v else 0.0 for v in (duty, tax, mpf, hmf, cotton_fee))
 
     m_tot = re.search(r"TOTAL\s+USD\s+(\(?[-+]?\$?\d[\d,]*\.\d{2}\)?-?)", full_text, re.IGNORECASE)
     if not m_tot:

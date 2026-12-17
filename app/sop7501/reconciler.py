@@ -48,6 +48,7 @@ class TaxRegisterRow:
     source_path: str = ""
     is_draft: bool = False
     file_id: str = ""
+    version_status: str = ""  # "" / accepted（已确认的 ACE 接受版本）/ superseded（非接受版本）
 
 
 @dataclass
@@ -140,8 +141,12 @@ def _build_inquiry_draft(inv: ParsedInvoice, reason_summary: str) -> str:
 def resolve_7501_versions(
     records: List[Parsed7501],
     run_date: datetime,
+    confirmed_versions: Optional[Dict[str, Dict]] = None,
 ) -> Tuple[List[TaxRegisterRow], int, List[str], List[AuditEvent]]:
-    """Apply SOP Step 2 rules grouped by Entry Number: merge identical 4-amounts, keep & cross-ref differing ones."""
+    """Apply SOP Step 2 rules grouped by Entry Number: merge identical 4-amounts, keep & cross-ref differing ones.
+
+    confirmed_versions：{Entry: {"fileId", "by", "at", "note"}}，报关行确认 ACE 接受版本后由使用方在页面上选定。
+    选定的版本为准（参与汇总和账单核对），其余版本保留在登记表中、标为非接受版本（SOP：等报关行确认）。"""
     grouped: Dict[str, List[Parsed7501]] = defaultdict(list)
     for r in records:
         grouped[r.entry_number].append(r)
@@ -192,7 +197,24 @@ def resolve_7501_versions(
             distinct_versions.append((chosen, dropped_list))
 
         has_conflict = len(distinct_versions) > 1
-        if has_conflict:
+        # 使用方已确认 ACE 接受版本：选中的文件可能是被合并的同金额旧件，按其金额找到对应版本
+        accepted: Optional[Parsed7501] = None
+        conf = (confirmed_versions or {}).get(entry_no)
+        if conf and has_conflict:
+            accepted = next(
+                (v for v, dropped in distinct_versions if conf.get("fileId") in {v.sha256, *(d.sha256 for d in dropped)}),
+                None,
+            )
+            if accepted is None:
+                audit_events.append(AuditEvent(
+                    "ACE版本确认失效", entry_no, "需重新确认",
+                    f"之前确认的版本文件已不在（可能已作废），请重新确认 ACE 接受版本（原确认：{conf.get('by')}）",
+                ))
+        elif conf:
+            audit_events.append(AuditEvent(
+                "ACE版本确认失效", entry_no, "无需确认", "该 Entry 已没有多版本冲突，之前的版本确认不再使用",
+            ))
+        if has_conflict and accepted is None:
             conflict_entries.append(entry_no)
             audit_events.append(
                 AuditEvent(
@@ -209,6 +231,20 @@ def resolve_7501_versions(
 
         for rec, dropped_list in distinct_versions:
             notes: List[str] = []
+            version_status = ""
+            if accepted is not None:
+                when = conf.get("at").strftime("%Y-%m-%d %H:%M") if isinstance(conf.get("at"), datetime) else ""
+                if rec is accepted:
+                    version_status = "accepted"
+                    notes.append(
+                        f"[已确认 ACE 版本] {conf.get('by')} {when} 确认以本版（${rec.total:,.2f}）为准：{conf.get('note') or ''}"
+                    )
+                else:
+                    version_status = "superseded"
+                    notes.append(
+                        f"[非 ACE 接受版本] 已确认以 {accepted.filename}（${accepted.total:,.2f}）为准，"
+                        "本版保留登记，不计入汇总、不参与账单核对"
+                    )
             if dropped_list:
                 notes.append(
                     f"[同金额版本已处理] 四项税额一致，合并 {len(dropped_list)} 份旧版本，保留较新合格件 {rec.filename}"
@@ -266,7 +302,8 @@ def resolve_7501_versions(
                     reference="；".join(notes),
                     verification=verif,
                     extra_lines_over_5=rec.extra_lines_over_5,
-                    has_version_conflict=has_conflict,
+                    has_version_conflict=has_conflict and accepted is None,
+                    version_status=version_status,
                     line_count=rec.line_count,
                     source_path=rec.source_path,
                     is_draft=rec.is_draft,
@@ -435,14 +472,19 @@ def reconcile_all(
     parsed_invoices: List[ParsedInvoice],
     skipped_other_pdfs: Optional[List[str]] = None,
     run_date: Optional[datetime] = None,
+    confirmed_versions: Optional[Dict[str, Dict]] = None,
 ) -> ReconcileReport:
     """Run SOP Steps 2, 3, and 4 end-to-end."""
     now_date = (run_date or datetime.now()).replace(hour=0, minute=0, second=0, microsecond=0)
-    tax_rows, merged_7501, conflict_entries, audit_events = resolve_7501_versions(parsed_7501s, now_date)
+    tax_rows, merged_7501, conflict_entries, audit_events = resolve_7501_versions(
+        parsed_7501s, now_date, confirmed_versions
+    )
 
+    # 非 ACE 接受版本不参与账单核对
     tax_by_entry: Dict[str, List[TaxRegisterRow]] = defaultdict(list)
     for tr in tax_rows:
-        tax_by_entry[tr.entry_number].append(tr)
+        if tr.version_status != "superseded":
+            tax_by_entry[tr.entry_number].append(tr)
 
     # Deduplicate invoices using 3-key rule: (Vendor, Invoice No., Entry, Line Details Hash)
     seen_inv_keys = set()

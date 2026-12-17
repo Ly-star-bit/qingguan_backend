@@ -3,13 +3,14 @@
 数据由后台定时任务（app/sop7501/service.py）每 30 分钟从 customs@hubs-scs.com 抓取 T-Link 邮件后生成，
 也可以在页面上「立即执行」或手动上传 PDF。接口权限由 Casbin 控制，角色见 app/sop7501/setup_roles.py：
   sop7501_viewer   查看两张登记表、统计、运行记录、PDF
-  sop7501_operator 另外可以立即执行、上传 PDF
+  sop7501_operator 另外可以立即执行、上传 PDF、人工处理（账单结案、确认 ACE 版本、作废误传的 PDF）
 """
 import re
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
+from pydantic import BaseModel
 
 from app.db_mongo import db
 from app.sop7501 import mailbox, service
@@ -20,6 +21,12 @@ sop7501_router = APIRouter(prefix="/sop7501", tags=["7501税单核对"])
 MAX_UPLOAD_FILES = 30
 MAX_UPLOAD_SIZE = 20 * 1024 * 1024
 FILE_ID_RE = re.compile(r"^[0-9a-f]{64}$")
+ENTRY_RE = re.compile(r"^[0-9A-Z]{3}-\d{7}-\d$")
+REVIEW_ACTIONS = {
+    "resolve_bill": "chainKey", "unresolve_bill": "chainKey",
+    "confirm_version": "entryNumber", "unconfirm_version": "entryNumber",
+    "exclude_file": "fileId", "restore_file": "fileId",
+}
 DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 BILL_RESULTS = ("✓", "待核", "❌")
 ROW_HIDDEN = {"gen": 0}
@@ -120,6 +127,7 @@ def bill_rows(
     request: Request,
     q: str = "",
     result: str = Query("", description="✓ / 待核 / ❌"),
+    resolved: str = Query("", description="open 未结案 / resolved 已结案"),
     date_from: Optional[str] = Query(None, alias="dateFrom"),
     date_to: Optional[str] = Query(None, alias="dateTo"),
     page: int = Query(1, ge=1),
@@ -133,6 +141,10 @@ def bill_rows(
         if result not in BILL_RESULTS:
             raise HTTPException(status_code=400, detail="核对结果只能是 ✓、待核、❌")
         conds.append({"checkResult": result})
+    if resolved == "open":
+        conds.append({"resolved": {"$ne": True}})
+    elif resolved == "resolved":
+        conds.append({"resolved": True})
     rng = _day_range("invoiceDate", date_from, date_to)
     if rng:
         conds.append(rng)
@@ -159,6 +171,14 @@ def logs(
         "pageSize": page_size,
         # 当前核对结果对应的处理说明（草稿过滤、同金额合并、多版本分叉、重复账单、跳过的 PDF）
         "events": state.get("auditEvents") or [],
+        "excludedFiles": [
+            {
+                "fileId": f["_id"], "name": f.get("name"), "reason": f.get("excludedReason"),
+                "by": f.get("excludedBy"), "at": service.iso(f.get("excludedAt")),
+            }
+            for f in db[FILES].find({"excluded": True}, {"name": 1, "excludedReason": 1, "excludedBy": 1, "excludedAt": 1})
+            .sort("excludedAt", -1).limit(500)
+        ],
     }
 
 
@@ -221,3 +241,39 @@ def upload(request: Request, files: List[UploadFile] = File(...)):
     # 重新核对在后台进行；正在运行时，那次运行结束后会自动再核对一次
     started = service.start_run("upload", user, fetch_email=False) if stored else False
     return {"files": results, "rebuildStarted": started}
+
+
+class ReviewBody(BaseModel):
+    action: str
+    chainKey: Optional[str] = None
+    entryNumber: Optional[str] = None
+    fileId: Optional[str] = None
+    note: Optional[str] = None
+
+
+@sop7501_router.post("/review", summary="7501核对：人工处理（结案、确认版本、作废文件）")
+def review(request: Request, body: ReviewBody):
+    user = _user(request)
+    field = REVIEW_ACTIONS.get(body.action)
+    if not field:
+        raise HTTPException(status_code=400, detail="未知操作")
+    value = (getattr(body, field) or "").strip()
+    if (
+        not value
+        or (field == "fileId" and not FILE_ID_RE.match(value))
+        or (field == "entryNumber" and not ENTRY_RE.match(value))
+        or len(value) > 200
+    ):
+        raise HTTPException(status_code=400, detail="参数不正确")
+    if body.action == "confirm_version" and not FILE_ID_RE.match(body.fileId or ""):
+        raise HTTPException(status_code=400, detail="请选择要确认的 7501 文件")
+    try:
+        return service.apply_review(
+            body.action, user,
+            chain_key=value if field == "chainKey" else None,
+            entry_number=value if field == "entryNumber" else None,
+            file_id=body.fileId,
+            note=body.note,
+        )
+    except service.ReviewError as e:
+        raise HTTPException(status_code=400, detail=str(e))

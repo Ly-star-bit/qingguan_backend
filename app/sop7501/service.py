@@ -7,6 +7,7 @@
   sop7501_bill_rows  税单及清关费账单登记（原「税单及清关费账单登记.xlsx」Sheet1）
   sop7501_runs       每次运行的记录（抓了哪些邮件、拦截了哪些、识别失败的文件、核对结果统计）
   sop7501_state      运行锁（_id=lock）、定时计划（_id=schedule）、当前核对说明和统计（_id=state）
+  sop7501_reviews    人工处理：账单结案（_id=bill:<申报号|Entry>）、确认 ACE 接受版本（_id=version:<Entry>），含历史
 PDF 文件存在 qingguan_backend/file/sop7501/<SHA-256>.pdf（与启动目录无关，可用 SOP7501_FILE_DIR 改成其他绝对路径）。
 
 每次运行都用库里全部已识别的 PDF 重新核对（账单可能比 7501 先到），按固定主键更新登记表、再删掉
@@ -17,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import imaplib
+import json
 import os
 import threading
 import time
@@ -42,6 +44,7 @@ TAX_ROWS = "sop7501_tax_rows"
 BILL_ROWS = "sop7501_bill_rows"
 RUNS = "sop7501_runs"
 STATE = "sop7501_state"
+REVIEWS = "sop7501_reviews"
 
 # 识别逻辑改动后加 1：下次运行会重新识别所有 PDF
 # 2：账单单号保留后缀、区分账单/贷项/借项、识别只有服务费的账单（SOP 第 3 步补账和贷项关联）
@@ -496,6 +499,7 @@ def _tax_doc(tr: TaxRegisterRow, created: Dict[str, Any]) -> Dict[str, Any]:
         "hasVersionConflict": tr.has_version_conflict,
         "isDraft": tr.is_draft,
         "lineCount": tr.line_count,
+        "versionStatus": tr.version_status,
     }
 
 
@@ -563,7 +567,8 @@ def _unique_keys(keys: List[str]) -> List[str]:
 def _kpis(tax_docs: List[Dict[str, Any]], bill_docs: List[Dict[str, Any]], report, files: Dict[str, int]) -> Dict[str, Any]:
     entries: Dict[str, Dict[str, Any]] = {}
     for t in tax_docs:
-        entries.setdefault(t["entryNumber"], t)
+        if t.get("versionStatus") != "superseded":
+            entries.setdefault(t["entryNumber"], t)
     # 「已确认」：无多版本冲突、不是草稿，且 A/G 核号通过（Verification = OK）
     confirmed = [
         t for t in entries.values() if not t["hasVersionConflict"] and not t["isDraft"] and t["verification"] == "OK"
@@ -576,6 +581,9 @@ def _kpis(tax_docs: List[Dict[str, Any]], bill_docs: List[Dict[str, Any]], repor
 
     def gov(cs: List[List[Dict[str, Any]]]) -> float:
         return round(sum(c[0]["chainNetGov"] for c in cs), 2)
+
+    def open_(cs: List[List[Dict[str, Any]]]) -> List[List[Dict[str, Any]]]:
+        return [c for c in cs if not c[0].get("resolved")]
     return {
         "taxRows": len(tax_docs),
         "entries": len(entries),
@@ -598,6 +606,12 @@ def _kpis(tax_docs: List[Dict[str, Any]], bill_docs: List[Dict[str, Any]], repor
         "govHold": gov(groups["待核"] + groups["❌"]),
         "govPending": gov(groups["待核"]),
         "govError": gov(groups["❌"]),
+        # 未结案（人工结案的不算）的笔数和政府税费
+        "billPendingOpen": len(open_(groups["待核"])),
+        "billErrorOpen": len(open_(groups["❌"])),
+        "govPendingOpen": gov(open_(groups["待核"])),
+        "govErrorOpen": gov(open_(groups["❌"])),
+        "confirmedVersions": sum(1 for t in tax_docs if t.get("versionStatus") == "accepted"),
         "serviceFees": round(sum(c[0]["chainNetService"] for c in chains.values()), 2),
         "mergedDuplicate7501": report.skipped_duplicate_7501,
         "skippedDuplicateInvoices": report.skipped_duplicate_invoices,
@@ -605,13 +619,44 @@ def _kpis(tax_docs: List[Dict[str, Any]], bill_docs: List[Dict[str, Any]], repor
     }
 
 
+def chain_fingerprint(rows: List[Dict[str, Any]]) -> str:
+    """一组账单当前的核对状态（结果、净额、单据、差异说明）。结案时记下，之后数据变化（来了新 7501、
+    新贷项等）指纹就会变，结案自动失效，需要重新确认。"""
+    rows = sorted(rows, key=lambda r: r.get("chainSeq") or 0)
+    head = rows[-1] if rows else {}
+    raw = json.dumps(
+        [head.get("checkResult"), head.get("chainNetGov"), [r.get("invoiceNo") for r in rows], head.get("diffNote")],
+        ensure_ascii=False,
+    )
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
+def _apply_resolutions(bill_docs: List[Dict[str, Any]]) -> None:
+    """把人工结案套到账单行上（不改系统核对结果，另加结案标记）。"""
+    reviews = {d["chainKey"]: d for d in db[REVIEWS].find({"type": "bill", "active": True})}
+    chains: Dict[str, List[Dict[str, Any]]] = {}
+    for b in bill_docs:
+        chains.setdefault(b["chainKey"], []).append(b)
+    for key, rows in chains.items():
+        rv = reviews.get(key)
+        valid = bool(rv) and rows[0]["checkResult"] != "✓" and rv.get("fingerprint") == chain_fingerprint(rows)
+        for b in rows:
+            b["resolved"] = valid
+            b["resolutionStale"] = bool(rv) and not valid and rows[0]["checkResult"] != "✓"
+            b["resolution"] = (
+                {"note": rv.get("note"), "by": rv.get("by"), "at": iso(rv.get("at"))} if rv else None
+            )
+
+
 def rebuild() -> Dict[str, Any]:
     """用库里全部已识别的 PDF 重新核对，写入两张登记表和当前核对说明。"""
     ensure_indexes()
+    # 作废的文件不参与登记和核对（不物理删除，可在运行记录页恢复）
     docs = list(db[FILES].find(
-        {"parserVersion": PARSER_VERSION},
+        {"parserVersion": PARSER_VERSION, "excluded": {"$ne": True}},
         {"records": 1, "invoices": 1, "kind": 1, "name": 1, "createdAt": 1, "source": 1, "emails.kind": 1},
     ).sort("createdAt", ASCENDING))
+    excluded_names = [d["name"] for d in db[FILES].find({"excluded": True}, {"name": 1})]
     # SOP 第 1 步：税单只认 chb.sea 发的 TLL Entry Document 邮件（或手动上传的）；
     # 附在账单等其他邮件里的 7501 不登记
     tax_docs_ok = [
@@ -626,7 +671,15 @@ def rebuild() -> Dict[str, Any]:
     created = {doc["_id"]: doc.get("createdAt") for doc in docs}
     inv_dates = {(i.sha256, i.invoice_no): i.invoice_date for i in invs}
 
-    report = reconcile_all(recs, invs, skipped_other_pdfs=skipped)
+    # 确认时间（Mongo 里是 UTC）转成服务器本地时间，写进 Reference 说明
+    confirmed = {
+        d["entryNumber"]: {**d, "at": _aware(d.get("at")).astimezone() if d.get("at") else None}
+        for d in db[REVIEWS].find({"type": "version", "active": True})
+    }
+    report = reconcile_all(recs, invs, skipped_other_pdfs=skipped, confirmed_versions=confirmed)
+    report.audit_events.extend(
+        AuditEvent("文件已作废", name, "不参与核对", "使用方作废的 PDF（可在运行记录页恢复）") for name in excluded_names
+    )
     report.audit_events.extend(
         AuditEvent("7501来源不符", name, "未登记", "附在账单等邮件里的 7501；SOP 只认 chb.sea 发的 TLL Entry Document 邮件或手动上传")
         for name in ignored_7501
@@ -640,6 +693,7 @@ def rebuild() -> Dict[str, Any]:
         chain_dates[b["chainKey"]] = max(chain_dates.get(b["chainKey"]) or "", b["recordDate"] or "")
     for b in bill_docs:
         b["chainDate"] = chain_dates[b["chainKey"]]
+    _apply_resolutions(bill_docs)
     bill_keys = _unique_keys([f"{b['fileId']}:{b['invoiceNo']}:{b['entryNumber']}" for b in bill_docs])
     _replace_rows(TAX_ROWS, list(zip(tax_keys, tax_docs)))
     _replace_rows(BILL_ROWS, list(zip(bill_keys, bill_docs)))
@@ -665,6 +719,102 @@ def rebuild() -> Dict[str, Any]:
         "billOk": kpis["billOk"], "billPending": kpis["billPending"], "billError": kpis["billError"],
         "conflictEntries": report.conflict_entries,
     }
+
+
+# ---------------------------------------------------------------- 人工处理（结案、确认版本、作废文件）
+
+
+class ReviewError(ValueError):
+    """人工处理的参数或状态不对，提示给使用方。"""
+
+
+NOTE_MAX = 500
+
+
+def _history(action: str, user: str, note: str = "") -> Dict[str, Any]:
+    return {"action": action, "note": note, "by": user, "at": _now()}
+
+
+def _save_review(rid: str, doc: Dict[str, Any], label: str) -> None:
+    db[REVIEWS].update_one(
+        {"_id": rid}, {"$set": doc, "$push": {"history": _history(label, doc["by"], doc["note"])}}, upsert=True
+    )
+
+
+def _deactivate_review(rid: str, user: str, label: str) -> None:
+    res = db[REVIEWS].update_one(
+        {"_id": rid, "active": True}, {"$set": {"active": False}, "$push": {"history": _history(label, user)}}
+    )
+    if not res.matched_count:
+        raise ReviewError("没有可撤销的记录，请刷新后再试")
+
+
+def apply_review(
+    action: str,
+    user: str,
+    chain_key: Optional[str] = None,
+    entry_number: Optional[str] = None,
+    file_id: Optional[str] = None,
+    note: Optional[str] = None,
+) -> Dict[str, Any]:
+    """页面上的人工处理。保存后在后台重新核对（正在运行时，那次结束后自动再核对）。
+    - resolve_bill / unresolve_bill：待核或 ❌ 的账单组结案（必须写说明），或撤销；
+      结案不改系统核对结果，组内数据之后有变化时结案自动失效
+    - confirm_version / unconfirm_version：多版本 7501 选定报关行确认的 ACE 接受版本，或撤销
+    - exclude_file / restore_file：作废误传的 PDF（必须写原因，不物理删除），或恢复"""
+    note = (note or "").strip()[:NOTE_MAX]
+    now = _now()
+    if action == "resolve_bill":
+        if not note:
+            raise ReviewError("请填写结案说明（报关行如何答复、PSC / 退补凭证等）")
+        rows = list(db[BILL_ROWS].find({"chainKey": chain_key}))
+        if not rows:
+            raise ReviewError("找不到这组账单，请刷新后再试")
+        if rows[0]["checkResult"] == "✓":
+            raise ReviewError("核对一致的账单不需要结案")
+        _save_review(f"bill:{chain_key}", {
+            "type": "bill", "chainKey": chain_key, "active": True, "note": note, "by": user, "at": now,
+            "fingerprint": chain_fingerprint(rows), "checkResult": rows[0]["checkResult"],
+            "chainNetGov": rows[0].get("chainNetGov"),
+        }, "结案")
+    elif action == "unresolve_bill":
+        _deactivate_review(f"bill:{chain_key}", user, "撤销结案")
+    elif action == "confirm_version":
+        if not note:
+            raise ReviewError("请填写确认依据（报关行回复、PSC 等）")
+        row = db[TAX_ROWS].find_one({"entryNumber": entry_number, "fileId": file_id})
+        if not row:
+            raise ReviewError("找不到这份 7501，请刷新后再试")
+        if not (row.get("hasVersionConflict") or row.get("versionStatus")):
+            raise ReviewError("该 Entry 没有多版本冲突，不需要确认版本")
+        _save_review(f"version:{entry_number}", {
+            "type": "version", "entryNumber": entry_number, "fileId": file_id, "total": row.get("total"),
+            "active": True, "note": note, "by": user, "at": now,
+        }, "确认 ACE 版本")
+    elif action == "unconfirm_version":
+        _deactivate_review(f"version:{entry_number}", user, "撤销版本确认")
+    elif action == "exclude_file":
+        if not note:
+            raise ReviewError("请填写作废原因")
+        res = db[FILES].update_one(
+            {"_id": file_id},
+            {"$set": {"excluded": True, "excludedReason": note, "excludedBy": user, "excludedAt": now},
+             "$push": {"history": _history("作废", user, note)}},
+        )
+        if not res.matched_count:
+            raise ReviewError("文件不存在")
+    elif action == "restore_file":
+        res = db[FILES].update_one(
+            {"_id": file_id, "excluded": True},
+            {"$set": {"excluded": False}, "$unset": {"excludedReason": "", "excludedBy": "", "excludedAt": ""},
+             "$push": {"history": _history("恢复", user)}},
+        )
+        if not res.matched_count:
+            raise ReviewError("该文件没有被作废")
+    else:
+        raise ReviewError("未知操作")
+    logger.info(f"7501 核对人工处理 {action} by {user}: {chain_key or entry_number or file_id} {note}")
+    return {"ok": True, "rebuildStarted": start_run("review", user, fetch_email=False)}
 
 
 # ---------------------------------------------------------------- 运行

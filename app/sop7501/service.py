@@ -835,10 +835,16 @@ def apply_review(
 # SOP 第 1 步「邮箱打不开就报告」：抓取失败时以 ALERT 级别记日志，由系统已有的报警邮件发出
 # （main_mongo.py 里 ALERT 日志会发邮件给运维邮箱）；持续失败时每 24 小时提醒一次，恢复时再通知一次
 ALERT_REPEAT = timedelta(hours=24)
-try:
-    logger.level("ALERT", no=35, color="<red>")
-except TypeError:
-    pass  # 已由 main_mongo.py 定义
+
+
+def _alert(message: str) -> None:
+    """以 ALERT 级别记日志。这个级别由 main_mongo.py 启动时定义（并发到运维邮箱），这里不能在导入时抢先定义：
+    loguru 不允许重复定义级别，main_mongo.py 再定义时会启动失败。单独运行（脚本、测试）没有这个级别时才补上。"""
+    try:
+        logger.level("ALERT")
+    except ValueError:
+        logger.level("ALERT", no=35, color="<red>")
+    logger.log("ALERT", message)
 
 
 def _note_mail_result(error: Optional[str]) -> None:
@@ -849,15 +855,14 @@ def _note_mail_result(error: Optional[str]) -> None:
         last = _aware(state.get("mailAlertedAt"))
         update: Dict[str, Any] = {"mailFailingSince": since, "mailLastError": error[:500]}
         if last is None or now - last >= ALERT_REPEAT:
-            logger.log(
-                "ALERT",
+            _alert(
                 f"7501 税单核对：customs 邮箱抓取失败（自 {since.astimezone():%Y-%m-%d %H:%M} 起），错误：{error}。"
                 "按 SOP 不换邮箱、不猜数据，请检查邮箱授权码（SOP7501_IMAP_PASS）或网络。",
             )
             update["mailAlertedAt"] = now
         db[STATE].update_one({"_id": "state"}, {"$set": update}, upsert=True)
     elif state.get("mailFailingSince"):
-        logger.log("ALERT", "7501 税单核对：customs 邮箱已恢复正常抓取")
+        _alert("7501 税单核对：customs 邮箱已恢复正常抓取")
         db[STATE].update_one(
             {"_id": "state"}, {"$unset": {"mailFailingSince": "", "mailAlertedAt": "", "mailLastError": ""}}
         )

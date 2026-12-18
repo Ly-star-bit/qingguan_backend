@@ -89,7 +89,17 @@ class BillRegisterRow:
     chain_net_tax: float = 0.0
     chain_net_other: float = 0.0
     compared_with_7501: bool = False  # 本组是否按金额与 7501 比对过（页面对照表据此决定是否标出差额）
+    chain_note: Optional[str] = None  # 整组的核对说明（diff_note 里属于整组的部分）
+    doc_note: Optional[str] = None  # 这张单据自己的说明（其他服务费明细、识别提示）
+    chain_net: Dict[str, float] = field(default_factory=dict)  # 整组净额（各金额列，账单表一组一行时显示）
     is_chain_head: bool = True  # 组内最后一张（问询话术只放在这一行）
+
+
+# 账单表一组一行时显示的净额列（与 ParsedInvoice 字段同名）
+CHAIN_NET_FIELDS = (
+    "mpf", "hmf", "cotton_fee", "duty", "tax", "customs_clearance", "customs_duty_and_fees", "total",
+    "lacey_act", "tsca_fee", "fda_fee", "exam_handling", "other_service_fees",
+)
 
 
 @dataclass
@@ -614,6 +624,7 @@ def reconcile_all(
                 row_parts.extend(f"[提示] {w}" for w in inv.warnings)
             diff_parts = chain_parts + row_parts
             is_head = seq == len(docs) - 1
+            chain_net = {k: round(getattr(net, k), 2) for k in CHAIN_NET_FIELDS}
             bill_rows.append(
                 BillRegisterRow(
                     check_result=check_result,
@@ -651,6 +662,9 @@ def reconcile_all(
                     chain_net_tax=net.tax,
                     chain_net_other=round(net.mpf + net.hmf + net.cotton_fee, 2),
                     compared_with_7501=r["compared"],
+                    chain_note=" ".join(chain_parts) if chain_parts else None,
+                    doc_note=" ".join(row_parts) if row_parts else None,
+                    chain_net=chain_net,
                     is_chain_head=is_head,
                 )
             )

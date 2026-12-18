@@ -131,7 +131,7 @@ def tax_rows(
     return _page(TAX_ROWS, query, [("receivedDate", -1), ("entryNumber", 1), ("_id", 1)], page, page_size)
 
 
-@sop7501_router.get("/bill-rows", summary="7501核对：税单及清关费账单登记")
+@sop7501_router.get("/bill-rows", summary="7501核对：税单及清关费账单登记（同一申报号 + Entry 一组一行）")
 def bill_rows(
     request: Request,
     q: str = "",
@@ -158,20 +158,75 @@ def bill_rows(
     if rng:
         conds.append(rng)
     query = {"$and": conds} if conds else {}
-    # 同一申报号的原账单、贷项、补开排在一起（组内按 原账单、/A、/B… 顺序）
-    sort = [("chainDate", -1), ("baseNo", -1), ("entryNumber", 1), ("chainSeq", 1), ("_id", 1)]
-    out = _page(BILL_ROWS, query, sort, page, page_size)
-    # 每行带上同一 Entry 在税单登记表里的 7501（含非接受版本、草稿），页面上直接对照，不用切到税单表
-    entries = sorted({it["entryNumber"] for it in out["items"] if it.get("entryNumber")})
+    # 同一申报号 + Entry 的原账单、贷项、补开按净额一起核对（SOP 第 3 步），表格一组一行；
+    # 组内任一张单据符合条件，整组列出
+    facet = list(db[BILL_ROWS].aggregate([
+        {"$match": query},
+        {"$group": {"_id": "$chainKey", "chainDate": {"$max": "$chainDate"}, "baseNo": {"$first": "$baseNo"},
+                    "entryNumber": {"$first": "$entryNumber"}}},
+        {"$sort": {"chainDate": -1, "baseNo": -1, "entryNumber": 1, "_id": 1}},
+        {"$facet": {"total": [{"$count": "n"}], "keys": [{"$skip": (page - 1) * page_size}, {"$limit": page_size}]}},
+    ]))[0]
+    total = facet["total"][0]["n"] if facet["total"] else 0
+    keys = [k["_id"] for k in facet["keys"]]
+    rows: Dict[str, List[Dict[str, Any]]] = {k: [] for k in keys}
+    for d in db[BILL_ROWS].find({"chainKey": {"$in": keys}}, ROW_HIDDEN).sort([("chainSeq", 1), ("_id", 1)]):
+        d["id"] = d.pop("_id")
+        rows[d["chainKey"]].append(d)
+    items = [_chain_item(rows[k]) for k in keys if rows[k]]
+    # 每组带上同一 Entry 在税单登记表里的 7501（含非接受版本、草稿），页面上直接对照，不用切到税单表
+    entries = sorted({it["entryNumber"] for it in items if it.get("entryNumber")})
     by_entry: Dict[str, List[Dict[str, Any]]] = {}
     if entries:
         cursor = db[TAX_ROWS].find({"entryNumber": {"$in": entries}}, TAX_MATCH_FIELDS).sort([("receivedDate", 1), ("_id", 1)])
         for t in cursor:
             t["id"] = t.pop("_id")
             by_entry.setdefault(t["entryNumber"], []).append(t)
-    for it in out["items"]:
+    for it in items:
         it["taxRows"] = by_entry.get(it.get("entryNumber") or "", [])
-    return out
+    return {"items": items, "total": total, "page": page, "pageSize": page_size}
+
+
+# 一组一行时，金额列显示整组净额（字段名与单据行相同）
+NET_COLUMNS = (
+    "mpf", "hmf", "cottonFee", "duty", "tax", "customsClearance", "customsDutyAndFees", "total",
+    "laceyAct", "tscaFee", "fdaFee", "examHandling", "otherServiceFees",
+)
+BLANK_WHEN_ZERO = {"mpf", "hmf", "cottonFee", "laceyAct", "tscaFee", "fdaFee", "examHandling"}
+# 整组共用的字段（组内各单据相同），取自组内最后一张
+CHAIN_FIELDS = (
+    "chainKey", "baseNo", "entryNumber", "checkResult", "resolved", "resolutionStale", "resolution", "chainSize",
+    "chainDate", "chainNetGov", "chainNetService", "chainNetDuty", "chainNetTax", "chainNetOther", "comparedWith7501",
+    "inquiryDraft",
+)
+
+
+def _chain_item(docs: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """一组单据（原账单、贷项、补开…，按组内顺序）合成表格的一行：整组字段 + 净额 + 组内单据明细。"""
+    head = next((d for d in docs if d.get("isChainHead")), docs[-1])
+    item: Dict[str, Any] = {k: head.get(k) for k in CHAIN_FIELDS}
+    item["id"] = head.get("chainKey") or head["id"]
+    item["chainSize"] = len(docs)
+    item["mawb"] = next((d["mawb"] for d in reversed(docs) if d.get("mawb")), "")
+    # 开票日期：组内最后一张有日期的单据
+    item["invoiceDateRaw"] = next((d["invoiceDateRaw"] for d in reversed(docs) if d.get("invoiceDateRaw")), "")
+    if len(docs) == 1:
+        d = docs[0]
+        item.update({k: d.get(k) for k in NET_COLUMNS})
+        item.update(invoiceNo=d.get("invoiceNo"), docRole=d.get("docRole"), fileId=d.get("fileId"),
+                    attachmentName=d.get("attachmentName"), diffNote=d.get("diffNote"))
+    else:
+        net = head.get("chainNet") or {}
+        effective = [d for d in docs if d.get("docRole") != "同号旧份"]
+        for k in NET_COLUMNS:
+            # 旧数据没有整组净额时，按组内单据相加（下一次运行后就有净额）
+            v = net.get(k, round(sum(d.get(k) or 0 for d in effective), 2))
+            # 与单张账单一致：没有这项费用的列留空
+            item[k] = None if k in BLANK_WHEN_ZERO and not v else v
+        item.update(invoiceNo=item["baseNo"], docRole=None, fileId=None, attachmentName=None,
+                    diffNote=head.get("chainNote") or head.get("diffNote"))
+    item["docs"] = docs
+    return item
 
 
 @sop7501_router.get("/logs", summary="7501核对：运行记录与拦截日志")

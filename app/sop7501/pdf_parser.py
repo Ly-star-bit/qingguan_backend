@@ -7,7 +7,8 @@
   供核对时把同一申报号的补账、贷项关联到原账单（SOP 第 3 步）；
 - 只有服务费（如查验费）的 T-Link 账单也识别，不再当成非目标 PDF 跳过（SOP：逐项拆出查验操作费和其他服务费）；
 - 贷项单的政府税费明细（Duty、MPF 等）按负数记，与括号里的 Customs Duty and Fees 一致；
-- 预览 PDF 时可以用 mark_pdf() 在识别时实际读取的位置画红框（只在调用 mark_pdf 时记录，平时识别不受影响）。
+- 预览 PDF 时可以用 mark_pdf() 在识别时实际读取的位置画红框（只在调用 mark_pdf 时记录，平时识别不受影响）；
+- 贷项单上印的是 "DATE 10-Dec-26"（不是 INVOICE DATE），读不到 INVOICE DATE 时读单独一行的 DATE。
 """
 
 from __future__ import annotations
@@ -552,10 +553,15 @@ def parse_invoice_pdf(doc: fitz.Document, file_path: str, sha256: str) -> List[P
               f"{invoice_no}（{'贷项' if doc_type == 'credit' else '借项' if doc_type == 'debit' else '账单'}）")
 
     m_idate = re.search(r"INVOICE\s+DATE\s+([^\n]+)", full_text)
+    date_label = "INVOICE DATE"
+    if not m_idate:
+        # 贷项单（CREDIT NOTE）的日期栏只写 DATE
+        m_idate = re.search(r"^\s*DATE\s+(\d{1,2}-[A-Za-z]{3}-\d{2,4})\s*$", full_text, re.MULTILINE)
+        date_label = "DATE"
     invoice_date_raw = m_idate.group(1).strip() if m_idate else ""
     invoice_date = parse_date_str(invoice_date_raw)
     if invoice_date_raw and len(doc) > 0:
-        _mark_near_label(doc[0], "INVOICE DATE", invoice_date_raw.split()[0], "Invoice Date", invoice_date_raw, below=4)
+        _mark_near_label(doc[0], date_label, invoice_date_raw.split()[0], "Invoice Date", invoice_date_raw, below=4)
 
     vendor = "T-LINK LOGISTICS INC." if "T-LINK LOGISTICS" in upper_text else "UNKNOWN BROKER"
 

@@ -48,7 +48,7 @@ REVIEWS = "sop7501_reviews"
 
 # 识别逻辑改动后加 1：下次运行会重新识别所有 PDF
 # 2：账单单号保留后缀、区分账单/贷项/借项、识别只有服务费的账单（SOP 第 3 步补账和贷项关联）
-PARSER_VERSION = 2
+PARSER_VERSION = 3  # 3：贷项单读取 DATE 栏的日期
 # 邮件过滤规则改动后加 1：下次运行按 BACKFILL_DAYS 重新扫一遍，之前被拦截的邮件重新判断
 # 2：接收 T-Link 的 CREDIT NOTE / DEBIT NOTE（贷项、借项）邮件
 MAIL_FILTER_VERSION = 2
@@ -475,6 +475,11 @@ def _fetch_mail(cfg: mailbox.MailConfig, run_id: str, token: str) -> Dict[str, A
 # ---------------------------------------------------------------- 核对、写入登记表
 
 
+def _camel(name: str) -> str:
+    head, *rest = name.split("_")
+    return head + "".join(w.capitalize() for w in rest)
+
+
 def _tax_doc(tr: TaxRegisterRow, created: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "awb": tr.awb,
@@ -545,6 +550,9 @@ def _bill_doc(br: BillRegisterRow, inv_dates: Dict[Tuple[str, str], Optional[dat
         "chainNetTax": br.chain_net_tax,
         "chainNetOther": br.chain_net_other,
         "comparedWith7501": br.compared_with_7501,
+        "chainNote": br.chain_note,
+        "docNote": br.doc_note,
+        "chainNet": {_camel(k): v for k, v in br.chain_net.items()},
         "isChainHead": br.is_chain_head,
     }
 

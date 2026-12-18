@@ -9,11 +9,12 @@ import re
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
+from loguru import logger
 from pydantic import BaseModel
 
 from app.db_mongo import db
-from app.sop7501 import mailbox, service
+from app.sop7501 import mailbox, pdf_parser, service
 from app.sop7501.service import BILL_ROWS, FILES, RUNS, STATE, TAX_ROWS
 
 sop7501_router = APIRouter(prefix="/sop7501", tags=["7501税单核对"])
@@ -28,6 +29,14 @@ REVIEW_ACTIONS = {
     "exclude_file": "fileId", "restore_file": "fileId",
 }
 DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+# 账单行上附带的 7501 字段（与税单登记表的列对应）
+TAX_MATCH_FIELDS = {
+    k: 1 for k in (
+        "entryNumber", "fileId", "attachmentName", "receivedDate", "awb", "blOrAwb", "importDate", "declarantDate",
+        "total", "duty", "tax", "other", "verification", "versionStatus", "hasVersionConflict", "isDraft",
+        "lineCount", "extraLinesOver5", "reference",
+    )
+}
 BILL_RESULTS = ("✓", "待核", "❌")
 ROW_HIDDEN = {"gen": 0}
 
@@ -151,7 +160,18 @@ def bill_rows(
     query = {"$and": conds} if conds else {}
     # 同一申报号的原账单、贷项、补开排在一起（组内按 原账单、/A、/B… 顺序）
     sort = [("chainDate", -1), ("baseNo", -1), ("entryNumber", 1), ("chainSeq", 1), ("_id", 1)]
-    return _page(BILL_ROWS, query, sort, page, page_size)
+    out = _page(BILL_ROWS, query, sort, page, page_size)
+    # 每行带上同一 Entry 在税单登记表里的 7501（含非接受版本、草稿），页面上直接对照，不用切到税单表
+    entries = sorted({it["entryNumber"] for it in out["items"] if it.get("entryNumber")})
+    by_entry: Dict[str, List[Dict[str, Any]]] = {}
+    if entries:
+        cursor = db[TAX_ROWS].find({"entryNumber": {"$in": entries}}, TAX_MATCH_FIELDS).sort([("receivedDate", 1), ("_id", 1)])
+        for t in cursor:
+            t["id"] = t.pop("_id")
+            by_entry.setdefault(t["entryNumber"], []).append(t)
+    for it in out["items"]:
+        it["taxRows"] = by_entry.get(it.get("entryNumber") or "", [])
+    return out
 
 
 @sop7501_router.get("/logs", summary="7501核对：运行记录与拦截日志")
@@ -183,7 +203,7 @@ def logs(
 
 
 @sop7501_router.get("/file", summary="7501核对：查看 PDF")
-def get_file(request: Request, file_id: str):
+def get_file(request: Request, file_id: str, marks: bool = Query(False, description="用红框标出识别内容")):
     _user(request)
     if not FILE_ID_RE.match(file_id or ""):
         raise HTTPException(status_code=400, detail="文件 ID 不正确")
@@ -191,6 +211,17 @@ def get_file(request: Request, file_id: str):
     path = service.file_path(file_id)
     if not doc or not path.is_file():
         raise HTTPException(status_code=404, detail="文件不存在")
+    if marks:
+        # 按识别逻辑再识别一遍，在实际读取的位置画红框；只在内存里生成，不改原文件。标注出错时返回原文件
+        try:
+            data, _, _ = pdf_parser.mark_pdf(str(path))
+            return Response(
+                content=data,
+                media_type="application/pdf",
+                headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"7501 核对：PDF 标注识别位置失败，返回原文件 {doc.get('name')}: {e}")
     return FileResponse(
         path,
         media_type="application/pdf",

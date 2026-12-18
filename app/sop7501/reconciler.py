@@ -84,6 +84,11 @@ class BillRegisterRow:
     chain_size: int = 1  # 组内单据数
     chain_net_gov: float = 0.0  # 组内政府税费净额（与 7501 比对的金额）
     chain_net_service: float = 0.0  # 组内服务费净额
+    # 与 7501 比对用的净额明细（单张账单就是它自己的金额）：Duty、Tax、Other（MPF + HMF + 棉花费，对 7501 Box 43）
+    chain_net_duty: float = 0.0
+    chain_net_tax: float = 0.0
+    chain_net_other: float = 0.0
+    compared_with_7501: bool = False  # 本组是否按金额与 7501 比对过（页面对照表据此决定是否标出差额）
     is_chain_head: bool = True  # 组内最后一张（问询话术只放在这一行）
 
 
@@ -532,6 +537,7 @@ def reconcile_all(
         if not single:
             chain_parts.append(_chain_summary(effective, base_no, net))
 
+        compared = False  # 是否按金额与 7501 比对过（仅服务费、原账单未抓到、冲销待重开、多 Entry 账单都没有比）
         if not has_gov:
             check_result, reason = "✓", ""
             chain_parts.append(
@@ -556,6 +562,7 @@ def reconcile_all(
         else:
             check_result, reason, cmp_parts = _compare_with_7501(net, matched_taxes)
             chain_parts.extend(cmp_parts)
+            compared = bool(matched_taxes) and len(net.entries_in_invoice) <= 1
 
         if superseded:
             for no in dict.fromkeys(d.invoice_no for d in superseded):
@@ -569,7 +576,7 @@ def reconcile_all(
                 check_result, reason = "待核", "同一单号收到多份明细不同的单据"
         results.append({
             "base_no": base_no, "entry": entry_no, "docs": docs, "superseded": superseded, "net": net,
-            "has_gov": has_gov, "result": check_result, "reason": reason, "parts": chain_parts,
+            "has_gov": has_gov, "result": check_result, "reason": reason, "parts": chain_parts, "compared": compared,
         })
 
     # SOP 第 3 步「重复账单排查」：同一 Entry 有多组（不同申报号）账单都收了政府税费，可能重复收费；
@@ -640,6 +647,10 @@ def reconcile_all(
                     chain_size=len(docs),
                     chain_net_gov=net.customs_duty_and_fees,
                     chain_net_service=net_service,
+                    chain_net_duty=net.duty,
+                    chain_net_tax=net.tax,
+                    chain_net_other=round(net.mpf + net.hmf + net.cotton_fee, 2),
+                    compared_with_7501=r["compared"],
                     is_chain_head=is_head,
                 )
             )

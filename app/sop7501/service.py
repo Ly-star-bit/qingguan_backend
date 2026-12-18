@@ -541,6 +541,10 @@ def _bill_doc(br: BillRegisterRow, inv_dates: Dict[Tuple[str, str], Optional[dat
         "chainSize": br.chain_size,
         "chainNetGov": br.chain_net_gov,
         "chainNetService": br.chain_net_service,
+        "chainNetDuty": br.chain_net_duty,
+        "chainNetTax": br.chain_net_tax,
+        "chainNetOther": br.chain_net_other,
+        "comparedWith7501": br.compared_with_7501,
         "isChainHead": br.is_chain_head,
     }
 

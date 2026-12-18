@@ -6,7 +6,8 @@
 - 账单单号保留后缀（BA00068612/B），按标题区分账单 / 贷项（CREDIT NOTE）/ 借项（DEBIT NOTE），
   供核对时把同一申报号的补账、贷项关联到原账单（SOP 第 3 步）；
 - 只有服务费（如查验费）的 T-Link 账单也识别，不再当成非目标 PDF 跳过（SOP：逐项拆出查验操作费和其他服务费）；
-- 贷项单的政府税费明细（Duty、MPF 等）按负数记，与括号里的 Customs Duty and Fees 一致。
+- 贷项单的政府税费明细（Duty、MPF 等）按负数记，与括号里的 Customs Duty and Fees 一致；
+- 预览 PDF 时可以用 mark_pdf() 在识别时实际读取的位置画红框（只在调用 mark_pdf 时记录，平时识别不受影响）。
 """
 
 from __future__ import annotations
@@ -14,9 +15,10 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     import pymupdf as fitz
@@ -184,6 +186,55 @@ class ParsedInvoice:
     current_amounts: bool = False  # 明细是 "Current Amounts"（调整后的累计金额），不是本单收取的金额
 
 
+# ---------------------------------------------------------------- 识别位置标注（预览时画红框）
+# mark_pdf() 识别期间这里是一个列表，记录每个识别值所在的页码和坐标；平时为 None，下面的 _mark* 直接返回
+_MARKS: ContextVar[Optional[List[Dict[str, Any]]]] = ContextVar("sop7501_marks", default=None)
+
+
+def _marking() -> bool:
+    return _MARKS.get() is not None
+
+
+def _mark(page: fitz.Page, rect, label: str, value: Any = None) -> None:
+    marks = _MARKS.get()
+    if marks is None or not rect:
+        return
+    marks.append({"page": page.number, "rect": tuple(float(v) for v in tuple(rect)[:4]), "label": label, "value": value})
+
+
+def _mark_words(page: fitz.Page, words, label: str, value: Any = None) -> None:
+    """把识别时取到的几个词合起来画一个框。"""
+    if words and _marking():
+        _mark(page, (min(w[0] for w in words), min(w[1] for w in words), max(w[2] for w in words), max(w[3] for w in words)),
+              label, value)
+
+
+def _mark_token(page: fitz.Page, area: Tuple[float, float, float, float], token: str, label: str, value: Any = None) -> None:
+    """在识别时取值的区域里，标出包含 token 的第一个词（就是被取到的那个值）。"""
+    if not token or not _marking():
+        return
+    hit = next((w for w in _words_in_rect(page, *area) if token in w[4]), None)
+    if hit:
+        _mark(page, hit[:4], label, value)
+
+
+def _mark_near_label(page: fitz.Page, label_text: str, token: str, label: str, value: Any = None, below: float = 30) -> None:
+    """按正文正则取到的值：在页面标签（如 INVOICE DATE、MAWB）右边或下方找这个值并标出。"""
+    if not token or not _marking():
+        return
+    for r in page.search_for(label_text):
+        hit = next((w for w in _words_in_rect(page, r.x0 - 2, r.y0 - 3, 600, r.y1 + below) if w[4] == token), None)
+        if hit:
+            _mark(page, hit[:4], label, value)
+            return
+
+
+def _first_word(page: fitz.Page, token: str) -> Optional[Tuple[float, float, float, float]]:
+    """页面上最靠上的、与 token 完全相同的词。"""
+    hits = [w for w in page.get_text("words") if w[4] == token]
+    return min(hits, key=lambda w: (w[1], w[0]))[:4] if hits else None
+
+
 def _words_in_rect(page: fitz.Page, x0: float, y0: float, x1: float, y1: float) -> List[Tuple[float, float, float, float, str]]:
     """Return sorted words intersecting the rectangle."""
     words = []
@@ -214,6 +265,7 @@ def _count_commodity_lines(page: fitz.Page, min_y: float, max_y: float = 765.0) 
     found = []
     for wx0, wy0, wx1, wy1, text in _words_in_rect(page, 15, min_y, 44, max_y):
         if re.fullmatch(r"\d{3}", text):
+            _mark(page, (wx0, wy0, wx1, wy1), "" if found else "Line No.", text)
             found.append(text)
     return found
 
@@ -236,6 +288,9 @@ def _parse_7501_page_group(
     is_draft = bool(re.search(r"\bDRAFT\b", full_text, re.IGNORECASE))
     if is_draft:
         warnings.append("检测到 DRAFT 草稿字样，按 SOP 仅作参考，严禁直接当作正式税单")
+        if _marking():
+            for r in page.search_for("DRAFT")[:1]:
+                _mark(page, r, "DRAFT", "草稿（不作为正式税单）")
 
     r_box1 = _find_label_y(page, "1. Filer")
     if not r_box1:
@@ -244,9 +299,13 @@ def _parse_7501_page_group(
 
     entry_matches = ENTRY_NO_RE.findall(_text_in_rect(page, 20, top_y + 10, 145, top_y + 26))
     entry_no = entry_matches[0] if entry_matches else ""
-    if not entry_no:
+    if entry_no:
+        _mark_token(page, (20, top_y + 10, 145, top_y + 26), entry_no, "Entry Number", entry_no)
+    else:
         all_entry = ENTRY_NO_RE.findall(full_text)
         entry_no = all_entry[0] if all_entry else ""
+        if entry_no and _marking():
+            _mark(page, _first_word(page, entry_no), "Entry Number", entry_no)
     if not entry_no:
         return None
 
@@ -262,9 +321,11 @@ def _parse_7501_page_group(
 
     port_code = ""
     if r_box6:
-        p_txt = _text_in_rect(page, r_box6[0] - 4, r_box6[3], (r_box7[0] - 2) if r_box7 else r_box6[2] + 15, r_box6[3] + 16)
+        p_area = (r_box6[0] - 4, r_box6[3], (r_box7[0] - 2) if r_box7 else r_box6[2] + 15, r_box6[3] + 16)
+        p_txt = _text_in_rect(page, *p_area)
         m_p = re.search(r"\b\d{4}\b", p_txt)
         port_code = m_p.group(0) if m_p else ""
+        _mark_token(page, p_area, port_code, "Port Code", port_code)
 
     entry_date = None
     if r_box7:
@@ -276,9 +337,11 @@ def _parse_7501_page_group(
     r_box11 = _find_label_y(page, "11. Import Date")
     mode_code = ""
     if r_box9:
-        m_txt = _text_in_rect(page, r_box9[0] - 4, r_box9[3], r_box9[2] + 35, r_box9[3] + 16)
+        m_area = (r_box9[0] - 4, r_box9[3], r_box9[2] + 35, r_box9[3] + 16)
+        m_txt = _text_in_rect(page, *m_area)
         m_m = re.search(r"\b\d{2}\b", m_txt)
         mode_code = m_m.group(0) if m_m else ""
+        _mark_token(page, m_area, mode_code, "Mode", f"{mode_code}（40 空运 / 10、11 海运）")
     if mode_code == "40":
         transport_mode = "空运"
     elif mode_code in ("10", "11"):
@@ -288,9 +351,12 @@ def _parse_7501_page_group(
 
     import_date = None
     if r_box11:
-        i_txt = _text_in_rect(page, r_box11[0] - 4, r_box11[3], 560, r_box11[3] + 16)
+        i_area = (r_box11[0] - 4, r_box11[3], 560, r_box11[3] + 16)
+        i_txt = _text_in_rect(page, *i_area)
         m_d = DATE_RE.search(i_txt)
         import_date = parse_date_str(m_d.group(1)) if m_d else None
+        if m_d:
+            _mark_token(page, i_area, m_d.group(1), "Import Date", m_d.group(1))
 
     r_box12 = _find_label_y(page, "12. B/L")
     r_box13 = _find_label_y(page, "13. Manufacturer")
@@ -300,6 +366,7 @@ def _parse_7501_page_group(
         tokens = _words_in_rect(page, 20, r_box12[3], bl_x1, r_box12[3] + 16)
         if tokens:
             bl_raw = tokens[0][4].strip()
+            _mark(page, tokens[0][:4], "B/L or AWB", bl_raw)
     if not bl_raw:
         # Fallback: Box 32 MASTER BILL/AWB line
         r_mb = _find_label_y(page, "MASTER BILL/AWB")
@@ -307,6 +374,7 @@ def _parse_7501_page_group(
             mb_words = _words_in_rect(page, r_mb[0] - 4, r_mb[3], r_mb[2] + 10, r_mb[3] + 16)
             if mb_words:
                 bl_raw = mb_words[0][4].strip()
+                _mark(page, mb_words[0][:4], "B/L or AWB", bl_raw)
 
     r_box20 = _find_label_y(page, "20. U.S. Port")
     port_unlading = ""
@@ -320,18 +388,25 @@ def _parse_7501_page_group(
     if r_box30:
         ior_lines_words = _words_in_rect(page, r_box30[0] - 4, r_box30[3], 555, r_box30[3] + 15)
         ior = " ".join(w[4] for w in ior_lines_words).strip()
+        _mark_words(page, ior_lines_words, "IOR", ior)
 
-    def extract_box_amount(anchor: str) -> float:
+    def extract_box_amount(anchor: str, label: str) -> float:
         r = _find_label_y(page, anchor)
         if not r:
             return 0.0
-        txt = _text_in_rect(page, r[0] - 4, r[3] - 2, 565, r[3] + 18)
-        return parse_money(txt)
+        area = (r[0] - 4, r[3] - 2, 565, r[3] + 18)
+        txt = _text_in_rect(page, *area)
+        amount = parse_money(txt)
+        if _marking():
+            hit = next((w for w in _words_in_rect(page, *area) if MONEY_SEARCH_RE.search(w[4])), None)
+            if hit:
+                _mark(page, hit[:4], label, f"{amount:,.2f}")
+        return amount
 
-    duty = extract_box_amount("41. Duty")
-    tax = extract_box_amount("42. Tax")
-    other = extract_box_amount("43. Other")
-    total = extract_box_amount("44. Total")
+    duty = extract_box_amount("41. Duty", "Duty")
+    tax = extract_box_amount("42. Tax", "Tax")
+    other = extract_box_amount("43. Other", "Other")
+    total = extract_box_amount("44. Total", "Total")
 
     # Self-check 7501 vertical arithmetic: Duty + Tax + Other == Total
     calc_total = round(duty + tax + other, 2)
@@ -341,9 +416,12 @@ def _parse_7501_page_group(
     r_box45 = _find_label_y(page, "45. DECLARANT")
     declarant_date = None
     if r_box45:
-        d_txt = _text_in_rect(page, 380, r_box45[3] - 2, 565, r_box45[3] + 18)
+        d_area = (380, r_box45[3] - 2, 565, r_box45[3] + 18)
+        d_txt = _text_in_rect(page, *d_area)
         m_d = DATE_RE.search(d_txt)
         declarant_date = parse_date_str(m_d.group(1)) if m_d else None
+        if m_d:
+            _mark_token(page, d_area, m_d.group(1), "Declarant Date", m_d.group(1))
 
     r_box47 = _find_label_y(page, "47. Broker")
     broker_file_no = ""
@@ -469,10 +547,15 @@ def parse_invoice_pdf(doc: fitz.Document, file_path: str, sha256: str) -> List[P
         title_kind = m_adj.group(0).upper() if m_adj else "INVOICE"
     doc_type = "credit" if title_kind.startswith("CREDIT") else "debit" if title_kind.startswith("DEBIT") else "invoice"
     invoice_no = f"{base_no}/{suffix}" if suffix else base_no
+    if _marking() and len(doc) > 0:
+        _mark(doc[0], _first_word(doc[0], invoice_no) or _first_word(doc[0], base_no), "Invoice No.",
+              f"{invoice_no}（{'贷项' if doc_type == 'credit' else '借项' if doc_type == 'debit' else '账单'}）")
 
     m_idate = re.search(r"INVOICE\s+DATE\s+([^\n]+)", full_text)
     invoice_date_raw = m_idate.group(1).strip() if m_idate else ""
     invoice_date = parse_date_str(invoice_date_raw)
+    if invoice_date_raw and len(doc) > 0:
+        _mark_near_label(doc[0], "INVOICE DATE", invoice_date_raw.split()[0], "Invoice Date", invoice_date_raw, below=4)
 
     vendor = "T-LINK LOGISTICS INC." if "T-LINK LOGISTICS" in upper_text else "UNKNOWN BROKER"
 
@@ -480,6 +563,8 @@ def parse_invoice_pdf(doc: fitz.Document, file_path: str, sha256: str) -> List[P
     m_mawb = re.search(r"MAWB\s+HAWB\s*\n[^\n]*?\n\s*([A-Z0-9]+)", full_text)
     if m_mawb:
         mawb = m_mawb.group(1).strip()
+        if len(doc) > 0:
+            _mark_near_label(doc[0], "MAWB", mawb, "MAWB", mawb, below=24)
     else:
         # Sea invoices use 'OCEAN BILL OF LADING' column in header
         r_obl = _find_label_y(doc[0], "OCEAN BILL OF LADING") if len(doc) > 0 else None
@@ -487,12 +572,20 @@ def parse_invoice_pdf(doc: fitz.Document, file_path: str, sha256: str) -> List[P
             obl_words = _words_in_rect(doc[0], r_obl[0] - 4, r_obl[3], r_obl[2] + 30, r_obl[3] + 18)
             if obl_words:
                 mawb = obl_words[0][4].strip()
+                _mark(doc[0], obl_words[0][:4], "B/L", mawb)
         if not mawb:
             m_mbl = re.search(r"Master[:\s]*([A-Z0-9]+)", full_text, re.IGNORECASE)
             if m_mbl:
                 mawb = m_mbl.group(1).strip()
+                if len(doc) > 0:
+                    _mark_near_label(doc[0], "Master", mawb, "MAWB", mawb, below=4)
 
     entries = list(dict.fromkeys(ENTRY_NO_RE.findall(full_text)))
+    if _marking():
+        for e in entries:
+            hit = next(((pg, r) for pg in doc for r in [_first_word(pg, e)] if r), None)
+            if hit:
+                _mark(hit[0], hit[1], "Entry Number", e)
     if not entries:
         warnings.append("账单内未识别到完整 Entry Number，仅可按运单线索排查")
         entries = [""]
@@ -535,7 +628,8 @@ def parse_invoice_pdf(doc: fitz.Document, file_path: str, sha256: str) -> List[P
 
         for row_words in rows:
             desc_words = [w[4] for w in row_words if w[0] < qty_col_x]
-            right_words = [w[4] for w in row_words if w[0] >= amt_col_x and MONEY_TOKEN_RE.match(w[4])]
+            right_hits = [w for w in row_words if w[0] >= amt_col_x and MONEY_TOKEN_RE.match(w[4])]
+            right_words = [w[4] for w in right_hits]
             row_text = " ".join(w[4] for w in row_words)
             charges_lines_for_hash.append(row_text)
 
@@ -548,45 +642,66 @@ def parse_invoice_pdf(doc: fitz.Document, file_path: str, sha256: str) -> List[P
 
                 if "customs clearance" in d_low:
                     customs_clearance = round(customs_clearance + amt, 2)
+                    fee_label = "Customs Clearance"
                     m_add = re.search(r"Base\s+Rate\s+USD\s+(\d+(?:\.\d{2})?)\s*\+\s*(\d+)\s+additional", desc_str, re.IGNORECASE)
                     if m_add:
                         clearance_base = float(m_add.group(1))
                         extra_lines_billed += int(m_add.group(2))
+                        _mark_words(page, [w for w in row_words if w[0] < qty_col_x], "Extra Lines",
+                                    f"加收 {m_add.group(2)} 行")
                 elif "customs duty and fees" in d_low:
                     customs_duty_and_fees = round(customs_duty_and_fees + amt, 2)
                     in_gov_block = True
                     has_gov_block = True
+                    fee_label = "Customs Duty and Fees"
                 elif "exam handling" in d_low:
                     exam_handling = round(exam_handling + amt, 2)
+                    fee_label = "Exam Handling"
                 elif "lacey act" in d_low:
                     lacey_act = round(lacey_act + amt, 2)
+                    fee_label = "Lacey Act"
                 elif "tsca" in d_low:
                     tsca_fee = round(tsca_fee + amt, 2)
+                    fee_label = "TSCA Fee"
                 elif "fda" in d_low:
                     fda_fee = round(fda_fee + amt, 2)
+                    fee_label = "FDA Fee"
                 else:
                     other_service_fees = round(other_service_fees + amt, 2)
                     extra_service_details.append((desc_str or "未命名服务费", amt))
+                    fee_label = "Other Service Fee"
+                _mark(page, right_hits[-1][:4], fee_label, f"{amt:,.2f}")
             else:
                 # Sub-line under Customs Duty and Fees OR continuation of multi-line description
                 sub_money = None
+                sub_hit = None
                 for w in reversed(row_words):
                     if w[0] < amt_col_x and MONEY_TOKEN_RE.match(w[4]):
                         sub_money = parse_money(w[4])
+                        sub_hit = w
                         break
 
                 if in_gov_block and sub_money is not None:
                     sub_desc = " ".join(w[4] for w in row_words if not MONEY_TOKEN_RE.match(w[4])).lower()
+                    sub_label = ""
                     if "merchandise processing" in sub_desc or "mpf" in sub_desc:
                         mpf = round(mpf + sub_money, 2)
+                        sub_label = "MPF"
                     elif "harbor maintenance" in sub_desc or "hmf" in sub_desc:
                         hmf = round(hmf + sub_money, 2)
+                        sub_label = "HMF"
                     elif "cotton" in sub_desc:
                         cotton_fee = round(cotton_fee + sub_money, 2)
+                        sub_label = "Cotton Fee"
                     elif "tax" in sub_desc:
                         tax = round(tax + sub_money, 2)
+                        sub_label = "Tax"
                     elif "duty" in sub_desc:
                         duty = round(duty + sub_money, 2)
+                        sub_label = "Duty"
+                    if sub_label:
+                        note = "（贷项单按负数计）" if is_credit else "（Current Amounts：调整后的累计金额）" if current_amounts else ""
+                        _mark(page, sub_hit[:4], sub_label, f"{sub_money:,.2f}{note}")
                 elif desc_words:
                     line_txt = " ".join(desc_words)
                     # Check if additional invoice line note spilled onto the next line right after Customs Clearance
@@ -594,6 +709,7 @@ def parse_invoice_pdf(doc: fitz.Document, file_path: str, sha256: str) -> List[P
                     if m_add and customs_clearance > 0 and extra_lines_billed == 0:
                         clearance_base = float(m_add.group(1))
                         extra_lines_billed += int(m_add.group(2))
+                        _mark_words(page, [w for w in row_words if w[0] < qty_col_x], "Extra Lines", f"加收 {m_add.group(2)} 行")
                     else:
                         pending_desc.append(line_txt)
 
@@ -614,6 +730,13 @@ def parse_invoice_pdf(doc: fitz.Document, file_path: str, sha256: str) -> List[P
     total = parse_money(m_tot.group(1)) if m_tot else round(
         customs_duty_and_fees + customs_clearance + exam_handling + lacey_act + tsca_fee + fda_fee + other_service_fees, 2
     )
+    if m_tot and _marking():
+        anchor = "TOTAL USD" if re.match(r"TOTAL", m_tot.group(0), re.IGNORECASE) else "SUBTOTAL"
+        for pg in doc:
+            before = len(_MARKS.get())
+            _mark_near_label(pg, anchor, m_tot.group(1), "Total", f"{total:,.2f}", below=6)
+            if len(_MARKS.get()) > before:
+                break
 
     if is_credit and total > 0:
         # Preserve negative sign for Credit Notes if PDF showed unsigned positive under Credit Memo
@@ -724,6 +847,7 @@ def parse_pdf_file(
                         j += 1
                     else:
                         break
+                marked = len(_MARKS.get() or [])
                 parsed = _parse_7501_page_group(
                     doc, i, cont_pages, file_path, sha256, mtime, pdf_created_at,
                     override_received_date=override_received_date,
@@ -731,6 +855,8 @@ def parse_pdf_file(
                 )
                 if parsed:
                     entries_found.append(parsed)
+                elif _marking():
+                    del _MARKS.get()[marked:]  # 这组页面最终没识别成 7501，去掉途中记下的位置
                 i = j
             else:
                 i += 1
@@ -742,5 +868,95 @@ def parse_pdf_file(
         if invs:
             return ([], invs, "invoice")
         return ([], [], "unknown")
+    finally:
+        doc.close()
+
+
+# ---------------------------------------------------------------- 预览：在识别位置画红框
+MARK_COLOR = (0.86, 0.1, 0.1)
+MARK_FONT_SIZE = 6.0
+# 第一个红框所在页的命名位置：预览时用 viewer.html#nameddest=sop7501mark 直接打开到这一页
+# （7501 常在整包文件的第 4、5 页；pdf.js 默认不按 PDF 的 OpenAction 跳页，命名位置可以）
+MARK_DEST = "sop7501mark"
+
+
+def _add_named_dest(doc: fitz.Document, name: str, page_index: int) -> None:
+    dest = f"[{doc[page_index].xref} 0 R /XYZ null null null]"
+    cat = doc.pdf_catalog()
+    kind, value = doc.xref_get_key(cat, "Dests")
+    if kind == "null":
+        doc.xref_set_key(cat, "Dests", f"<</{name} {dest}>>")
+    elif kind == "xref":
+        doc.xref_set_key(int(value.split()[0]), name, dest)
+    elif kind == "dict":
+        doc.xref_set_key(cat, f"Dests/{name}", dest)
+
+
+def _place_label(page: fitz.Page, rect: fitz.Rect, text: str, taken: List[fitz.Rect]) -> None:
+    """红框旁边写上字段名：依次试框的右边、左边、上方、下方，放在不压住原文字和其他标注的位置；
+    都放不下就不写（悬停红框仍可看识别结果）。"""
+    width = fitz.get_text_length(text, fontname="helv", fontsize=MARK_FONT_SIZE)
+    h = MARK_FONT_SIZE
+    for x, y in (
+        (rect.x1 + 1.5, rect.y1 - 1.5),
+        (rect.x0 - 1.5 - width, rect.y1 - 1.5),
+        (rect.x1 - width, rect.y0 - 1),
+        (rect.x1 - width, rect.y1 + h),
+        (rect.x0, rect.y0 - 1),
+        (rect.x0, rect.y1 + h),
+    ):
+        box = fitz.Rect(x - 0.5, y - h * 0.8, x + width + 0.5, y + 1)
+        if not page.rect.contains(box) or any(box.intersects(t) for t in taken):
+            continue
+        page.insert_text((x, y), text, fontname="helv", fontsize=MARK_FONT_SIZE, color=MARK_COLOR)
+        taken.append(box)
+        return
+
+
+def mark_pdf(file_path: str) -> Tuple[bytes, Optional[int], int]:
+    """按识别逻辑把 PDF 再识别一遍，在每个识别值实际读取的位置画红框、旁边写字段名；
+    鼠标悬停红框可看识别结果（PDF 批注）。返回 (标注后的 PDF, 第一个红框所在页（从 1 开始）, 红框数)。
+    标注只在内存里生成，不改原文件。"""
+    token = _MARKS.set([])
+    try:
+        parse_pdf_file(file_path)
+        marks = list(_MARKS.get() or [])
+    finally:
+        _MARKS.reset(token)
+    doc = fitz.open(file_path)
+    try:
+        seen = set()
+        count = 0
+        # 识别用的文字坐标是页面未旋转时的方向：有旋转的页先转正再画，画完转回去（红框随页面一起旋转）
+        rotations = {i: doc[i].rotation for i in {m["page"] for m in marks} if doc[i].rotation}
+        for i in rotations:
+            doc[i].set_rotation(0)
+        # 每页已经占用的位置：原文字 + 红框 + 已写的字段名（字段名不能压住它们）
+        taken: Dict[int, List[fitz.Rect]] = {}
+        for m in marks:
+            if m["page"] not in taken:
+                taken[m["page"]] = [fitz.Rect(w[:4]) + (0.5, 0.8, -0.5, -0.8) for w in doc[m["page"]].get_text("words")]
+            taken[m["page"]].append(fitz.Rect(m["rect"]) + (-2, -1.5, 2, 1.5))
+        for m in marks:
+            key = (m["page"], tuple(round(v) for v in m["rect"]), m["label"])
+            if key in seen:
+                continue
+            seen.add(key)
+            page = doc[m["page"]]
+            rect = fitz.Rect(m["rect"]) + (-1.5, -1, 1.5, 1)
+            annot = page.add_rect_annot(rect)
+            annot.set_colors(stroke=MARK_COLOR)
+            annot.set_border(width=1)
+            annot.set_info(title="系统识别", content=f"{m['label'] or '识别'}：{m['value']}")
+            annot.update()
+            if m["label"]:
+                _place_label(page, rect, m["label"], taken[m["page"]])
+            count += 1
+        for i, rot in rotations.items():
+            doc[i].set_rotation(rot)
+        first = min((m["page"] for m in marks), default=None)
+        if first is not None:
+            _add_named_dest(doc, MARK_DEST, first)
+        return doc.tobytes(deflate=True), (first + 1 if first is not None else None), count
     finally:
         doc.close()

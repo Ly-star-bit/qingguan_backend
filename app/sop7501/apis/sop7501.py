@@ -263,9 +263,16 @@ def get_file(request: Request, file_id: str, marks: bool = Query(False, descript
     if not FILE_ID_RE.match(file_id or ""):
         raise HTTPException(status_code=400, detail="文件 ID 不正确")
     doc = db[FILES].find_one({"_id": file_id}, {"name": 1})
-    path = service.file_path(file_id)
-    if not doc or not path.is_file():
+    if not doc:
         raise HTTPException(status_code=404, detail="文件不存在")
+    path = service.pdf_path(file_id)
+    if path is None:
+        # 升级前下载、还没存进 MongoDB 的 PDF 只在原来那个后端目录里
+        raise HTTPException(
+            status_code=404,
+            detail=f"PDF 还没有存进 MongoDB，本后端的文件目录 {service.FILE_DIR} 里也没有（记录还在）。"
+                   "请在存有 PDF 的后端目录运行一次 python -m app.sop7501.migrate_pdfs，或重新上传这个 PDF",
+        )
     if marks:
         # 按识别逻辑再识别一遍，在实际读取的位置画红框；只在内存里生成，不改原文件。标注出错时返回原文件
         try:

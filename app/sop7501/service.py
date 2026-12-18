@@ -8,7 +8,9 @@
   sop7501_runs       每次运行的记录（抓了哪些邮件、拦截了哪些、识别失败的文件、核对结果统计）
   sop7501_state      运行锁（_id=lock）、定时计划（_id=schedule）、当前核对说明和统计（_id=state）
   sop7501_reviews    人工处理：账单结案（_id=bill:<申报号|Entry>）、确认 ACE 接受版本（_id=version:<Entry>），含历史
-PDF 文件存在 qingguan_backend/file/sop7501/<SHA-256>.pdf（与启动目录无关，可用 SOP7501_FILE_DIR 改成其他绝对路径）。
+PDF 存在 MongoDB（GridFS：sop7501_pdf.files / sop7501_pdf.chunks，文件名 = SHA-256），换部署目录也能取到；
+qingguan_backend/file/sop7501/<SHA-256>.pdf 只是本机缓存（可用 SOP7501_FILE_DIR 改成其他绝对路径），缺了会从库里取回。
+升级前下载的 PDF 只在当时的后端目录里：每次运行开始时自动存进库，也可以运行 python -m app.sop7501.migrate_pdfs。
 
 每次运行都用库里全部已识别的 PDF 重新核对（账单可能比 7501 先到），按固定主键更新登记表、再删掉
 不再出现的行，页面不会读到空表。Record Date 是第一次收到该 PDF 的日期，不随重新核对变化。
@@ -29,6 +31,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import gridfs
 from loguru import logger
 from pymongo import ASCENDING, DESCENDING, ReplaceOne
 from pymongo.errors import DuplicateKeyError
@@ -45,6 +48,7 @@ BILL_ROWS = "sop7501_bill_rows"
 RUNS = "sop7501_runs"
 STATE = "sop7501_state"
 REVIEWS = "sop7501_reviews"
+PDF_BUCKET = "sop7501_pdf"  # GridFS，PDF 正本
 
 # 识别逻辑改动后加 1：下次运行会重新识别所有 PDF
 # 2：账单单号保留后缀、区分账单/贷项/借项、识别只有服务费的账单（SOP 第 3 步补账和贷项关联）
@@ -52,7 +56,7 @@ PARSER_VERSION = 3  # 3：贷项单读取 DATE 栏的日期
 # 邮件过滤规则改动后加 1：下次运行按 BACKFILL_DAYS 重新扫一遍，之前被拦截的邮件重新判断
 # 2：接收 T-Link 的 CREDIT NOTE / DEBIT NOTE（贷项、借项）邮件
 MAIL_FILTER_VERSION = 2
-# 默认放在后端代码目录下，不随启动目录变化（文件找不到会被记为识别失败）
+# PDF 的本机缓存目录（正本在 MongoDB）。默认放在后端代码目录下，不随启动目录变化
 FILE_DIR = Path(os.getenv("SOP7501_FILE_DIR") or Path(__file__).resolve().parents[2] / "file" / "sop7501")
 INTERVAL_MINUTES = max(5, int(os.getenv("SOP7501_INTERVAL_MINUTES") or 30))
 # 第一次运行往回抓多少天的邮件；之后从上次成功抓取的日期往前 OVERLAP_DAYS 天开始搜（按 Message-ID 去重）
@@ -98,7 +102,85 @@ def _local_time(dt: Optional[datetime]) -> Optional[str]:
 
 
 def file_path(file_id: str) -> Path:
+    """本机缓存的位置。PDF 正本在 MongoDB，读取用 pdf_path()。"""
     return FILE_DIR / f"{file_id}.pdf"
+
+
+def _bucket() -> gridfs.GridFSBucket:
+    return gridfs.GridFSBucket(db, bucket_name=PDF_BUCKET)
+
+
+def _in_mongo(file_id: str) -> bool:
+    return db[f"{PDF_BUCKET}.files"].find_one({"filename": file_id}, {"_id": 1}) is not None
+
+
+def _put_mongo(file_id: str, data: bytes) -> None:
+    """PDF 存进 MongoDB（已有就不再存）。用 SHA-256 作文件名、库自动生成 _id：两个后端同时存同一个文件
+    最多多一份相同的，不会互相覆盖或删掉对方写了一半的数据。"""
+    if not _in_mongo(file_id):
+        _bucket().upload_from_stream(file_id, data, metadata={"sha256": file_id})
+    db[FILES].update_one({"_id": file_id}, {"$set": {"inMongo": True}})
+
+
+def _write_cache(file_id: str, data: bytes) -> Path:
+    path = file_path(file_id)
+    FILE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+    tmp.write_bytes(data)
+    try:
+        os.replace(tmp, path)
+    except OSError:
+        # Windows 上别的请求正打开着同一个缓存文件时不能替换；内容相同（文件名就是 SHA-256），用已有的即可
+        tmp.unlink(missing_ok=True)
+        if not path.is_file():
+            raise
+    return path
+
+
+def pdf_path(file_id: str) -> Optional[Path]:
+    """PDF 在本机的路径：缓存里有直接用，没有就从 MongoDB 取回写进缓存；库里也没有返回 None。"""
+    path = file_path(file_id)
+    if path.is_file():
+        return path
+    try:
+        data = _bucket().open_download_stream_by_name(file_id).read()
+    except gridfs.errors.NoFile:
+        return None
+    if hashlib.sha256(data).hexdigest() != file_id:
+        logger.error(f"7501 核对：MongoDB 里的 PDF 内容与文件 ID 不符 {file_id}")
+        return None
+    return _write_cache(file_id, data)
+
+
+def sync_pdfs_to_mongo(source_dir: Optional[Path] = None, token: Optional[str] = None) -> Dict[str, Any]:
+    """把还没存进 MongoDB 的 PDF 从硬盘存进去（升级前下载的 PDF 只在当时那个后端目录里）。
+    每次运行开始时自动做一遍；PDF 在别的目录时运行 python -m app.sop7501.migrate_pdfs --dir <目录>。"""
+    folder = Path(source_dir) if source_dir else FILE_DIR
+    uploaded, missing, bad = 0, [], []
+    for doc in db[FILES].find({"inMongo": {"$ne": True}}, {"name": 1, "excluded": 1}):
+        fid = doc["_id"]
+        if _in_mongo(fid):  # 别的后端已经存过
+            db[FILES].update_one({"_id": fid}, {"$set": {"inMongo": True}})
+            continue
+        path = folder / f"{fid}.pdf"
+        if not path.is_file():
+            if not doc.get("excluded"):  # 作废的文件找不到不算问题（作废就是找不回来时的处理办法）
+                missing.append(doc.get("name") or fid)
+            continue
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != fid:
+            bad.append(doc.get("name") or fid)
+            continue
+        _put_mongo(fid, data)
+        uploaded += 1
+        if token and uploaded % 50 == 0:
+            _touch_lock(token)
+    return {
+        "uploaded": uploaded,
+        "missing": len(missing),
+        "missingFiles": missing[:MAX_LOGGED],
+        "bad": bad[:MAX_LOGGED],
+    }
 
 
 _indexes_ready = False
@@ -174,12 +256,9 @@ def store_pdf(
 ) -> Tuple[str, bool]:
     """保存 PDF，返回 (文件ID, 是否新文件)。内容相同的文件只存一份，再次出现时只补记来源邮件。"""
     fid = hashlib.sha256(data).hexdigest()
-    path = file_path(fid)
-    if not path.is_file():
-        FILE_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
-        tmp.write_bytes(data)
-        os.replace(tmp, path)
+    if not file_path(fid).is_file():
+        _write_cache(fid, data)
+    _put_mongo(fid, data)
     doc = {
         "_id": fid,
         "name": name,
@@ -190,6 +269,7 @@ def store_pdf(
         "createdAt": _now(),
         "kind": "pending",
         "parserVersion": 0,
+        "inMongo": True,
     }
     try:
         db[FILES].insert_one(doc)
@@ -210,6 +290,18 @@ def store_pdf(
 def _filter_fields(cls, d: Dict[str, Any]) -> Dict[str, Any]:
     names = {f.name for f in fields(cls)}
     return {k: v for k, v in d.items() if k in names}
+
+
+def _load_parsed(cls, docs: List[Dict[str, Any]], key: str) -> list:
+    """把库里的识别结果还原成 dataclass。旧版本的结果缺字段时跳过那一条并记日志，不让整次核对失败。"""
+    out = []
+    for doc in docs:
+        for d in doc.get(key) or []:
+            try:
+                out.append(cls(**_filter_fields(cls, d)))
+            except TypeError as e:
+                logger.warning(f"7501 核对：{doc.get('name')} 的识别结果（版本 {doc.get('parserVersion')}）无法使用，跳过：{e}")
+    return out
 
 
 def _items(records: List[Dict[str, Any]], invoices: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -240,19 +332,19 @@ def file_summary(doc: Dict[str, Any]) -> Dict[str, Any]:
 def parse_stored_file(doc: Dict[str, Any]) -> Dict[str, Any]:
     """识别一个已保存的 PDF，结果写回 sop7501_files，返回识别摘要。"""
     fid = doc["_id"]
-    path = file_path(fid)
+    path = pdf_path(fid)
     emails = sorted(doc.get("emails") or [], key=lambda e: e.get("receivedAt") or datetime.max)
     first = emails[0] if emails else {}
     received = first.get("receivedAt")
     mbl = first.get("mbl") or extract_mbl_from_filename(doc.get("name") or "")
     summary: Dict[str, Any] = {"fileId": fid, "name": doc.get("name")}
-    if not path.is_file():
-        # 文件不在（换了部署目录、被杀毒软件锁住等）：不改原识别结果和版本号，下次运行再试；
-        # 重新上传同一个 PDF 会把文件补回来
-        msg = f"PDF 文件不存在：{path}"
+    if path is None:
+        # 库里和本机都没有（升级前下载、还没存进库的 PDF 不在这个后端目录）：不改原识别结果和版本号，
+        # 下次运行再试；在存有 PDF 的目录运行 migrate_pdfs 或重新上传同一个 PDF 会把文件补回来
+        msg = f"PDF 不在 MongoDB，也不在本后端的文件目录：{file_path(fid)}"
         logger.warning(f"7501 核对：{msg}（{doc.get('name')}），保留原识别结果，下次运行再试")
         db[FILES].update_one({"_id": fid}, {"$set": {"parseError": msg, "fileMissing": True}})
-        summary.update(kind="error", error=f"{msg}（保留原识别结果，下次运行再试；可重新上传该 PDF）")
+        summary.update(kind="error", missing=not doc.get("excluded"), error=f"{msg}（保留原识别结果，下次运行再试；可重新上传该 PDF）")
         return summary
     try:
         recs, invs, kind = parse_pdf_file(str(path), override_received_date=received, override_mbl=mbl or None)
@@ -297,6 +389,7 @@ def _parse_pending(token: Optional[str]) -> Dict[str, Any]:
             _touch_lock(token)
     return {
         "count": len(parsed),
+        "missing": sum(1 for p in parsed if p.get("missing")),
         "failed": [p for p in parsed if p.get("kind") == "error"][:MAX_LOGGED],
         "unknown": [p["name"] for p in parsed if p.get("kind") == "unknown"][:MAX_LOGGED],
         "files": [p for p in parsed if p.get("kind") in ("7501", "invoice")][:MAX_LOGGED],
@@ -664,8 +757,10 @@ def rebuild() -> Dict[str, Any]:
     """用库里全部已识别的 PDF 重新核对，写入两张登记表和当前核对说明。"""
     ensure_indexes()
     # 作废的文件不参与登记和核对（不物理删除，可在运行记录页恢复）
+    # 本次没能按新版本重新识别的文件（PDF 不在、暂时识别失败）沿用上次的识别结果，不能当成没有这个文件，
+    # 否则在缺 PDF 的部署目录里跑一次核对就会把登记表清空；从没识别过的（pending）没有结果，不参与
     docs = list(db[FILES].find(
-        {"parserVersion": PARSER_VERSION, "excluded": {"$ne": True}},
+        {"kind": {"$ne": "pending"}, "excluded": {"$ne": True}},
         {"records": 1, "invoices": 1, "kind": 1, "name": 1, "createdAt": 1, "source": 1, "emails.kind": 1},
     ).sort("createdAt", ASCENDING))
     excluded_names = [d["name"] for d in db[FILES].find({"excluded": True}, {"name": 1})]
@@ -677,8 +772,8 @@ def rebuild() -> Dict[str, Any]:
     ]
     ok_ids = {doc["_id"] for doc in tax_docs_ok}
     ignored_7501 = [doc["name"] for doc in docs if doc.get("records") and doc["_id"] not in ok_ids]
-    recs = [Parsed7501(**_filter_fields(Parsed7501, d)) for doc in tax_docs_ok for d in doc.get("records") or []]
-    invs = [ParsedInvoice(**_filter_fields(ParsedInvoice, d)) for doc in docs for d in doc.get("invoices") or []]
+    recs = _load_parsed(Parsed7501, tax_docs_ok, "records")
+    invs = _load_parsed(ParsedInvoice, docs, "invoices")
     skipped = [doc["name"] for doc in docs if doc.get("kind") in ("unknown", "error")]
     created = {doc["_id"]: doc.get("createdAt") for doc in docs}
     inv_dates = {(i.sha256, i.invoice_no): i.invoice_date for i in invs}
@@ -907,8 +1002,22 @@ def _execute(token: str, trigger: str, user: Optional[str], fetch_email: bool) -
         seconds["mail"] = round(time.monotonic() - t0, 1)
     try:
         t1 = time.monotonic()
+        result["store"] = sync_pdfs_to_mongo(token=token)
+        seconds["store"] = round(time.monotonic() - t1, 1)
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"7501 核对：PDF 存入 MongoDB 失败 {traceback.format_exc()}")
+        errors.append(f"PDF 存入 MongoDB 失败：{e}")
+    try:
+        t1 = time.monotonic()
         result["parse"] = _parse_pending(token)
         seconds["parse"] = round(time.monotonic() - t1, 1)
+        missing = max(result.get("store", {}).get("missing", 0), result["parse"]["missing"])
+        if missing:
+            # 升级前下载的 PDF 还只在原来那个后端目录里（库里的记录是共用的）
+            errors.append(
+                f"{missing} 个 PDF 不在 MongoDB，也不在本后端的文件目录 {FILE_DIR}，沿用上次的识别结果；"
+                "请在存有这些 PDF 的后端目录运行一次 python -m app.sop7501.migrate_pdfs（或用 --dir 指定 PDF 所在目录）"
+            )
         t1 = time.monotonic()
         result["rebuild"] = rebuild()
         seconds["rebuild"] = round(time.monotonic() - t1, 1)

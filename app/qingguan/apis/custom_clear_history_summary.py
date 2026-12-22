@@ -46,20 +46,21 @@ async def create_summary(summary: dict, session: MongoClient = Depends(get_sessi
     result = db.custom_clear_history_summary.insert_one(summary_dict)
     summary_dict["id"] = str(result.inserted_id)
     # logger.info(f"新增清理历史汇总成功: {summary_dict}")
-    # 货值/重量
-    money_per_kg = summary_dict["total_price_sum"] / summary_dict["gross_weight_kg"]
-    port_or_packing = (
-        summary_dict["port"] if summary_dict["port"] else summary_dict["packing_type"]
-    )
-    if summary_dict["estimated_tax_rate_cny_per_kg"] >= 1.2 or money_per_kg < 0.46:
-        email_data = {
-            "receiver_email": "caitlin.fang@hubs-scs.com",
-            "subject": f"{summary_dict['user_id']}-{'-'.join(summary_dict['filename'].split('-')[1:-1]).replace('CI&PL','').strip()}-{round(money_per_kg,2)}-{summary_dict['estimated_tax_rate_cny_per_kg']} CNY/Kg-{port_or_packing}-税金{summary_dict['estimated_tax_amount']}-{summary_dict['gross_weight_kg']}Kg-货值{summary_dict['total_price_sum']}",
-            "body": "",
-            "status": 0,
-            "create_time": datetime.now()
-        }
-        db.email_queue.insert_one(email_data)
+    # 税金/重量偏高、货值/重量偏低时的提醒邮件已停用（2026-12-21）
+    # # 货值/重量
+    # money_per_kg = summary_dict["total_price_sum"] / summary_dict["gross_weight_kg"]
+    # port_or_packing = (
+    #     summary_dict["port"] if summary_dict["port"] else summary_dict["packing_type"]
+    # )
+    # if summary_dict["estimated_tax_rate_cny_per_kg"] >= 1.2 or money_per_kg < 0.46:
+    #     email_data = {
+    #         "receiver_email": "caitlin.fang@hubs-scs.com",
+    #         "subject": f"{summary_dict['user_id']}-{'-'.join(summary_dict['filename'].split('-')[1:-1]).replace('CI&PL','').strip()}-{round(money_per_kg,2)}-{summary_dict['estimated_tax_rate_cny_per_kg']} CNY/Kg-{port_or_packing}-税金{summary_dict['estimated_tax_amount']}-{summary_dict['gross_weight_kg']}Kg-货值{summary_dict['total_price_sum']}",
+    #         "body": "",
+    #         "status": 0,
+    #         "create_time": datetime.now()
+    #     }
+    #     db.email_queue.insert_one(email_data)
     # for detail in summary_dict['details']:
     #     detail['summary_log_id'] = summary_dict['id']
     #     detail['generation_time'] = summary_dict['generation_time']

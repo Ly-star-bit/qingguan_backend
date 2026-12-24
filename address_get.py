@@ -14,6 +14,12 @@ from app.utils import fedex_process_excel_with_zip_codes, ups_process_excel_with
 from rpa_tools.email_tools import read_email_by_subject, send_email
 logger.add("logs/address_get.log")
 
+# customer_info 的 status：0 待处理，1 已处理，2 查不到地址（不再重试）
+# Smarty 正常返回但没有匹配的地址
+ADDRESS_NOT_FOUND = "未查询到地址"
+# 同一条记录连续多少次查不到地址后不再重试；网络错误不计入次数
+MAX_NOT_FOUND_ATTEMPTS = 3
+
 class AddressProcessor:
     def __init__(self):
         load_dotenv()
@@ -232,7 +238,7 @@ class AddressProcessor:
         使用Smarty API查询地址信息，优先从缓存获取
         
         Returns:
-            str: 地址类型 (Residential/Commercial)，如果出错则返回None
+            str: 地址类型 (Residential/Commercial)；没有匹配的地址返回ADDRESS_NOT_FOUND；请求出错返回None
         """
         # 先从缓存中查询
         cached_result = self.get_address_from_cache(street, secondary, city, state, zipcode)
@@ -304,7 +310,7 @@ class AddressProcessor:
                     
                     self.save_address_to_cache(street, secondary, city, state, zipcode, address_type)
                     return address_type
-                return None
+                return ADDRESS_NOT_FOUND
                 
             except Exception as e:
                 logger.error(f"使用代理请求时发生错误: {str(e)}")
@@ -366,12 +372,12 @@ class AddressProcessor:
                 upsert=True
             )
 
-    def update_address_info(self, client_id: str, address_info: str):
+    def update_address_info(self, client_id: str, excel_name: str, address_info: str):
         """
         更新地址信息
         """
         self.customer_info_collection.update_one(
-            {'client_id': client_id,'status':0},
+            {'client_id': client_id, 'excel_name': excel_name, 'status': 0},
             {
                 '$set': {
                     'address_info': address_info,
@@ -380,12 +386,33 @@ class AddressProcessor:
             }
         )
 
-    def update_price(self, client_id: str):
+    def mark_address_not_found(self, record: dict):
+        """
+        记录一次查不到地址，达到上限后标为失败，不再重试
+        """
+        not_found_count = record.get('not_found_count', 0) + 1
+        update_data = {
+            'not_found_count': not_found_count,
+            'updated_at': datetime.now()
+        }
+        if not_found_count >= MAX_NOT_FOUND_ATTEMPTS:
+            update_data['status'] = 2
+            update_data['address_info'] = ADDRESS_NOT_FOUND
+            logger.warning(f"客户 {record['client_id']} 连续 {not_found_count} 次查不到地址，不再重试")
+        else:
+            logger.warning(f"客户 {record['client_id']} 第 {not_found_count} 次查不到地址，稍后重试")
+
+        self.customer_info_collection.update_one(
+            {'_id': record['_id'], 'status': 0},
+            {'$set': update_data}
+        )
+
+    def update_price(self, client_id: str, excel_name: str):
         """
         更新价格信息
         """
         # 获取文档
-        doc = self.customer_info_collection.find_one({'client_id': client_id,'status':0})
+        doc = self.customer_info_collection.find_one({'client_id': client_id, 'excel_name': excel_name, 'status': 0})
         if not doc:
             return
         
@@ -426,7 +453,7 @@ class AddressProcessor:
             update_data['price'] = price
             
         self.customer_info_collection.update_one(
-            {'client_id': client_id,'status':0},
+            {'client_id': client_id, 'excel_name': excel_name, 'status': 0},
             {'$set': update_data}
         )
 
@@ -471,7 +498,7 @@ class AddressProcessor:
         """
         重新获取失败的地址信息，并发送邮件给相关用户
         """
-        # 查找地址信息为None的记录
+        # 查找待处理的记录
         failed_records = list(self.customer_info_collection.find({'status': 0}))
         
         if not failed_records:
@@ -481,15 +508,11 @@ class AddressProcessor:
         success_count = 0
         fail_count = 0
         
-        # 记录处理过的excel文件名
-        processed_files = set()
-        
         # 按excel_name分组处理记录
         excel_records = {}
         for record in failed_records:
             excel_name = record.get('excel_name')
             if excel_name:
-                processed_files.add(excel_name)
                 if excel_name not in excel_records:
                     excel_records[excel_name] = []
                 excel_records[excel_name].append(record)
@@ -500,53 +523,50 @@ class AddressProcessor:
                 # 使用process_smarty_address处理该excel文件的所有记录
                 self.process_smarty_address(excel_name)
                 
-                # 统计处理结果
-                processed_records = list(self.customer_info_collection.find({
-                    'excel_name': excel_name,
+                # 统计本次重试的结果
+                file_success = self.customer_info_collection.count_documents({
+                    '_id': {'$in': [record['_id'] for record in records]},
                     'status': 1  # 已成功处理的记录
-                }))
-                success_count += len(processed_records)
-                fail_count += len(records) - len(processed_records)
+                })
+                success_count += file_success
+                fail_count += len(records) - file_success
                 
             except Exception as e:
                 logger.error(f"处理{excel_name}的地址信息时发生错误: {str(e)}")
                 fail_count += len(records)
                 continue
-        
-        # 如果有成功处理的记录，则为每个excel文件发送更新后的结果
-        if success_count > 0:
-            for excel_name in processed_files:
-                # 获取相同excel文件名的所有记录
-                records = list(self.customer_info_collection.find({'excel_name': excel_name}))
-                if not records:
-                    continue
-                    
-                # 获取email_sender
-                email_sender = records[0].get('email_sender')
-                if not email_sender:
-                    logger.warning(f"未找到{excel_name}对应的email_sender")
-                    continue
-                
-                # 使用新的export_to_excel_by_name函数导出结果
-                output_path = self.export_to_excel_by_name(excel_name)
-                if not output_path:
-                    logger.warning(f"导出{excel_name}的结果失败")
-                    continue
-                
-                try:
-                    # 发送邮件
-                    send_email(
-                        receiver_email=email_sender,
-                        subject="私人仓地址信息重试处理结果",
-                        body=f'已完成地址信息重新处理\n成功: {success_count}条\n失败: {fail_count}条',
-                        attachments=[output_path]
-                    )
-                    logger.info(f"已发送重试结果给 {email_sender}")
-                except Exception as e:
-                    logger.error(f"发送邮件给 {email_sender} 时出错: {str(e)}")
-                
+            
+            # 该文件的记录全部有结果（成功或查不到地址）后才发送，否则等下一轮重试
+            if self.customer_info_collection.count_documents({'excel_name': excel_name, 'status': 0}) == 0:
+                self.send_retry_result(excel_name, records[0].get('email_sender'))
         
         return success_count, fail_count
+
+    def send_retry_result(self, excel_name: str, email_sender: str):
+        """
+        导出重试完成的excel文件，并发送给对应的用户
+        """
+        if not email_sender:
+            logger.warning(f"未找到{excel_name}对应的email_sender")
+            return
+        
+        output_path = self.export_to_excel_by_name(excel_name)
+        if not output_path:
+            logger.warning(f"导出{excel_name}的结果失败")
+            return
+        
+        success_count = self.customer_info_collection.count_documents({'excel_name': excel_name, 'status': 1})
+        not_found_count = self.customer_info_collection.count_documents({'excel_name': excel_name, 'status': 2})
+        try:
+            send_email(
+                receiver_email=email_sender,
+                subject="私人仓地址信息重试处理结果",
+                body=f'已完成地址信息重新处理\n成功: {success_count}条\n失败: {not_found_count}条',
+                attachments=[output_path]
+            )
+            logger.info(f"已发送重试结果给 {email_sender}")
+        except Exception as e:
+            logger.error(f"发送邮件给 {email_sender} 时出错: {str(e)}")
 
     def process_excel_file(self, excel_path: str):
         """
@@ -600,6 +620,7 @@ class AddressProcessor:
                     'updated_at': datetime.now(),
                     'excel_name': excel_name,
                     'email_sender': self.email_sender if self.email_sender else "yu.luo@hubs-scs.com",
+                    'not_found_count': 0,
                     'status': 0  # 初始状态为0
                 }
 
@@ -651,10 +672,12 @@ class AddressProcessor:
                     record['zipcode']
                 )
                 
-                if address_info:
+                if address_info == ADDRESS_NOT_FOUND:
+                    self.mark_address_not_found(record)
+                elif address_info:
                     # 更新地址信息和状态
-                    self.update_address_info(client_id, address_info)
-                    self.update_price(client_id)
+                    self.update_address_info(client_id, excel_name, address_info)
+                    self.update_price(client_id, excel_name)
                     
                     # 更新状态为1
                     self.customer_info_collection.update_one(
@@ -746,9 +769,7 @@ class AddressProcessor:
             logger.error(f"导出Excel时发生错误: {str(e)}")
             return None
 
-def main():
-    processor = AddressProcessor()
-    
+def main(processor: AddressProcessor):
     # 1. 先检查是否有新邮件
     email_data = read_email_by_subject(subject_input="私人仓地址信息获取",seen=True,email_num=3)
     
@@ -852,15 +873,15 @@ def test():
         logger.info(f"处理结果已导出到: {output_path}")
     else:
         logger.warning("还有未处理完的记录，未生成导出文件")
+
 if __name__ == "__main__":
-    test()
-    # import schedule
-    
-    # schedule.every(60).seconds.do(main)
+    # test()
+    import schedule
 
-    # while True:
-    #     schedule.run_pending()
-    #     time.sleep(10)  # 等待1秒以避免CPU占用过高
-   
-    
+    # 只创建一次，避免每轮都新建 MongoDB 连接
+    address_processor = AddressProcessor()
+    schedule.every(60).seconds.do(main, address_processor)
 
+    while True:
+        schedule.run_pending()
+        time.sleep(10)  # 等待10秒以避免CPU占用过高

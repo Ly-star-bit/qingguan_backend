@@ -30,6 +30,34 @@ def decode_text(data):
             continue
     raise ValueError("无法使用已知编码解码数据")
 
+# 每次最多检查最新的多少封未读邮件
+MAX_UNREAD_CHECK = 50
+_UID_RE = re.compile(rb"UID (\d+)")
+
+def _fetch_subjects(mail, uids):
+    """批量只取邮件标题，不下载正文和附件，也不改变已读状态
+
+    Args:
+        mail: 已打开收件箱的 IMAP 连接
+        uids (list): 邮件 UID 列表
+
+    Returns:
+        dict: UID -> 解码后的标题
+    """
+    status, data = mail.uid('FETCH', b','.join(uids), '(BODY.PEEK[HEADER.FIELDS (SUBJECT)])')
+    if status != 'OK':
+        raise imaplib.IMAP4.error("读取邮件标题失败")
+    subjects = {}
+    for item in data or []:
+        if not isinstance(item, tuple):
+            continue
+        uid_match = _UID_RE.search(item[0])
+        if not uid_match:
+            continue
+        header = email.message_from_bytes(item[1])
+        subjects[uid_match.group(1)] = decode_text(decode_header(header.get('Subject', ''))[0][0])
+    return subjects
+
 @retry(stop=stop_after_attempt(3), wait=wait_fixed(5),reraise=True)
 def read_email_by_subject(email_user=None, email_pass=None, subject_input=None, seen=False,email_num=1):
     """通过subject查询邮箱并获取附件
@@ -64,38 +92,42 @@ def read_email_by_subject(email_user=None, email_pass=None, subject_input=None, 
 
     imap_host = config.get('IMAPSettings', 'imap_server')  # 始终从配置文件获取服务器地址
 
+    subject_key = subject_input.strip().lower()
+    results = []
+
     # 建立与邮件服务器的安全连接
     mail = imaplib.IMAP4_SSL(imap_host)
-    mail.login(email_user, email_pass)
-    mail.select("inbox")
-    
-    subject_encoded = f'{subject_input.strip().lower()}'.encode('gbk')
     try:
-        # mail.literal = subject_encoded
-        filter_str = f'UNSEEN'
-        status, email_ids = mail.search(None, filter_str)
+        mail.login(email_user, email_pass)
+        mail.select("inbox")
 
-    except imaplib.IMAP4.error as e:
-        logger.error(f"error in search email: {str(e)}")
-        mail.logout()
-        return
+        try:
+            # 用 UID 而不是序号：邮箱里有人删除、移动邮件时，序号会变
+            status, data = mail.uid('SEARCH', 'UNSEEN')
+        except imaplib.IMAP4.error as e:
+            logger.error(f"error in search email: {str(e)}")
+            return
 
-    if status != 'OK':
-        logger.warning("No unread emails found with the subject!")
-        return
-    results = []
-    for num in list(reversed(email_ids[0].split()))[:50]:
-        typ, data = mail.fetch(num, '(RFC822)')
-        if not data[0]:
-            continue
-        for response_part in data:
-            if isinstance(response_part, tuple):
-                msg = email.message_from_bytes(response_part[1])
-                subject:str = decode_header(msg.get('Subject', ''))[0][0]
+        if status != 'OK':
+            logger.warning("No unread emails found with the subject!")
+            return
 
-                if decode_text(subject_encoded) not in decode_text(subject.strip().lower()):
+        uids = sorted((data[0] or b'').split(), key=int, reverse=True)[:MAX_UNREAD_CHECK]
+        if not uids:
+            return results
+
+        # 先只取标题，标题匹配的才下载整封邮件，否则每次轮询都会把所有未读邮件连附件重新下载一遍
+        subjects = _fetch_subjects(mail, uids)
+        for uid in uids:
+            subject = subjects.get(uid)
+            if subject is None or subject_key not in subject.strip().lower():
+                continue
+
+            typ, data = mail.uid('FETCH', uid, '(BODY.PEEK[])')
+            for response_part in data or []:
+                if not isinstance(response_part, tuple):
                     continue
-                
+                msg = email.message_from_bytes(response_part[1])
                 email_body = None
                 attachments = []
 
@@ -122,17 +154,21 @@ def read_email_by_subject(email_user=None, email_pass=None, subject_input=None, 
                     'body': email_body,
                     'from': from_email,
                     'attachments': attachments,
-                    "subject":decode_text(subject)
+                    "subject": subject
                 })
                 if seen:
-                    mail.store(num, 'FLAGS', '\\Seen')
+                    mail.uid('STORE', uid, '+FLAGS', '(\\Seen)')
 
                 if len(results) == email_num:
                     #获取指定的几封邮件
                     return results
-    mail.close()
-    mail.logout()
-    return results
+        return results
+    finally:
+        try:
+            mail.logout()
+        except Exception:
+            pass
+
 @retry(stop=stop_after_attempt(3), wait=wait_fixed(5),reraise=True)
 def send_email(smtp_server=None, port=None, username=None, password=None,
                sender_email=None, receiver_email=None, subject=None, body=None, attachments=None, cc=None):

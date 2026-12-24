@@ -238,8 +238,12 @@ class AddressProcessor:
         使用Smarty API查询地址信息，优先从缓存获取
         
         Returns:
-            str: 地址类型 (Residential/Commercial)；没有匹配的地址返回ADDRESS_NOT_FOUND；请求出错返回None
+            str: 地址类型 (Residential/Commercial)；地址为空、无效或没有匹配返回ADDRESS_NOT_FOUND；请求出错返回None
         """
+        # 地址为空时不用请求，Smarty只会返回400/429
+        if not any(str(value).strip() for value in (street, city, state, zipcode)):
+            return ADDRESS_NOT_FOUND
+
         # 先从缓存中查询
         cached_result = self.get_address_from_cache(street, secondary, city, state, zipcode)
         if cached_result:
@@ -314,6 +318,9 @@ class AddressProcessor:
                 
             except Exception as e:
                 logger.error(f"使用代理请求时发生错误: {str(e)}")
+                # 400表示地址本身无效，重试也不会成功
+                if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 400:
+                    return ADDRESS_NOT_FOUND
                 retry_count += 1
                 if proxies:
                     # 如果使用代理失败，从列表中移除该代理
@@ -601,6 +608,10 @@ class AddressProcessor:
                 city = str(row['收件人城市'])
                 state = str(row['收件人省洲'])
                 zipcode = str(row['收件人邮编'])
+
+                # 跳过空白行，否则会一直查不到地址，导致整个文件的结果发不出去
+                if pd.isna(row['客户']) and not any(value.strip() for value in (street, secondary, city, state, zipcode)):
+                    continue
 
                 # 获取偏远信息
                 remote_type = remote_info.get(client_id, '未知')

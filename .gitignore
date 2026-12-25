@@ -122,5 +122,7 @@ file/inspection/
 file/shiying/
 # 7501 税单/账单核对：从邮箱抓取和手动上传的 PDF
 file/sop7501/
+# 未上线单号：官网截图（本地文件夹，不入库）
+file/tracking_shots/
 # 本地 MongoDB 备份数据（不入库）
 mongo_backup/

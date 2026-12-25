@@ -50,6 +50,7 @@ from app.inspection.apis.inspection import inspection_router
 from app.shiying.apis.shiying import shiying_router
 from app.sop7501.apis.sop7501 import sop7501_router
 from app.sop7501.service import start_scheduler as start_sop7501, stop_scheduler as stop_sop7501
+from app.offline_tracking.apis.offline_tracking import offline_tracking_router
 from app.route_17track.apis.route_17track import router_17track
 from app.skudetail.apis.skudetail import skudetail_router
 from app.api_keys.apis.api_keys import api_key_router
@@ -157,6 +158,7 @@ app.include_router(tool_auto_router, prefix="/api")
 app.include_router(inspection_router, prefix="/api")
 app.include_router(shiying_router, prefix="/api")
 app.include_router(sop7501_router, prefix="/api")
+app.include_router(offline_tracking_router, prefix="/api")
 # 挂载静态文件
 mount_static_files(app)
 
